@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  MarkBridge — macOS launchd agent (example)
+
+  Install (per-user agent; starts at login):
+    1. Edit every value marked EDIT below.
+    2. cp deploy/com.markbridge.server.plist ~/Library/LaunchAgents/
+    3. launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.markbridge.server.plist
+       (older macOS: launchctl load ~/Library/LaunchAgents/com.markbridge.server.plist)
+    4. Logs: tail -f ~/Library/Logs/markbridge.log   (path set below)
+
+  Stop / remove:
+    launchctl bootout gui/$(id -u)/com.markbridge.server
+    rm ~/Library/LaunchAgents/com.markbridge.server.plist
+
+  Restart after editing this file: bootout, then bootstrap again.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.markbridge.server</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<!-- EDIT: absolute path to Node >= 22.5 (`which node` in Terminal).
+		     Apple Silicon Homebrew: /opt/homebrew/bin/node
+		     Intel Homebrew:         /usr/local/bin/node -->
+		<string>/opt/homebrew/bin/node</string>
+		<string>server.js</string>
+	</array>
+
+	<!-- EDIT: absolute path to the MarkBridge checkout (contains server.js). -->
+	<key>WorkingDirectory</key>
+	<string>/Users/EDIT-username/markbridge</string>
+
+	<key>EnvironmentVariables</key>
+	<dict>
+		<!-- Bind address. 127.0.0.1 = this Mac only (safest default).
+		     For LAN/Tailscale access use 0.0.0.0 (all interfaces) or this
+		     Mac's LAN/Tailscale IP, AND list every hostname/IP clients will
+		     use in MARKBRIDGE_ALLOWED_HOSTS — both must be set; see
+		     deploy/README.md. -->
+		<key>HOST</key>
+		<string>127.0.0.1</string>
+		<!-- Port. Default 3847. -->
+		<key>PORT</key>
+		<string>3847</string>
+		<!-- EDIT: comma-separated hostnames/IPs clients connect with, e.g.
+		     mymac.tail1234.ts.net,192.168.1.50
+		     Loopback (localhost, 127.0.0.1, ::1) is always allowed.
+		     Leave empty for loopback-only. -->
+		<key>MARKBRIDGE_ALLOWED_HOSTS</key>
+		<string></string>
+		<!-- EDIT (optional): where the database + token live.
+		     Default is <checkout>/data; uncomment to move it.
+		<key>MARKBRIDGE_DATA_DIR</key>
+		<string>/Users/EDIT-username/Library/Application Support/MarkBridge</string>
+		-->
+		<!-- Optional: pin the bearer token instead of the generated
+		     data/token file. Prefer the generated file; if you set this,
+		     anyone who can read this plist can read the token.
+		<key>MARKBRIDGE_TOKEN</key>
+		<string>EDIT-replace-with-a-long-random-token</string>
+		-->
+		<!-- Optional: seed sample profiles on first run only.
+		     Remove after first start.
+		<key>MARKBRIDGE_SEED</key>
+		<string>1</string>
+		-->
+	</dict>
+
+	<!-- Start when the agent is loaded (i.e. at login) and restart on crash. -->
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+
+	<!-- EDIT: log paths (the directory must exist; ~/Library/Logs does). -->
+	<key>StandardOutPath</key>
+	<string>/Users/EDIT-username/Library/Logs/markbridge.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/EDIT-username/Library/Logs/markbridge.err.log</string>
+</dict>
+</plist>

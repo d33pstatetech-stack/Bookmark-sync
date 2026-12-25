@@ -84,7 +84,35 @@ function badRequest(message, code = 'BAD_REQUEST') {
 /* Request guards: Host allowlist, CORS allowlist, auth, rate limit    */
 /* ------------------------------------------------------------------ */
 
-const ALLOWED_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
+// Loopback is always allowed. MARKBRIDGE_ALLOWED_HOSTS adds hostnames/IPs
+// for LAN/Tailscale access (comma-separated, e.g.
+// "192.168.1.50,myserver.tail1234.ts.net"). Entries may include a scheme,
+// port, or IPv6 brackets; they are normalized to bare lowercase hostnames.
+// Anything that does not look like a hostname/IP is ignored with a warning —
+// a typo must never silently widen the allowlist (no wildcards, ever).
+function parseAllowedHosts(raw) {
+  const hosts = new Set(['localhost', '127.0.0.1', '::1']);
+  for (const entry of String(raw || '').split(',')) {
+    let value = entry.trim().toLowerCase();
+    if (!value) continue;
+    value = value.replace(/^[a-z][a-z0-9+.-]*:\/\//, ''); // strip scheme
+    value = value.split('/')[0]; // strip any path
+    if (value.startsWith('[')) {
+      const end = value.indexOf(']');
+      value = end === -1 ? '' : value.slice(1, end);
+    } else if ((value.match(/:/g) || []).length === 1) {
+      value = value.split(':')[0]; // strip :port (single colon only; bare IPv6 has many)
+    }
+    if (/^[a-z0-9._-]+$/.test(value) || /^[0-9a-f:]+$/.test(value)) {
+      hosts.add(value);
+    } else {
+      console.warn(`Ignoring invalid MARKBRIDGE_ALLOWED_HOSTS entry: ${JSON.stringify(entry.trim())}`);
+    }
+  }
+  return hosts;
+}
+
+const ALLOWED_HOSTS = parseAllowedHosts(process.env.MARKBRIDGE_ALLOWED_HOSTS);
 
 function hostAllowed(req) {
   const host = req.headers.host;
@@ -107,9 +135,20 @@ function hostAllowed(req) {
 
 function originAllowed(origin) {
   if (!origin || typeof origin !== 'string') return false;
-  return /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin)
-    || /^chrome-extension:\/\/[a-z]+$/.test(origin)
-    || /^moz-extension:\/\/[a-z0-9-]+$/.test(origin);
+  if (/^chrome-extension:\/\/[a-z]+$/.test(origin)) return true;
+  if (/^moz-extension:\/\/[a-z0-9-]+$/.test(origin)) return true;
+  // Web UI origins: http/https on an allowlisted host (loopback by default,
+  // plus MARKBRIDGE_ALLOWED_HOSTS for LAN/Tailscale/reverse-proxy names).
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return ALLOWED_HOSTS.has(hostname);
 }
 
 function corsHeaders(req) {
@@ -824,7 +863,20 @@ server.requestTimeout = 60000;
 server.keepAliveTimeout = 5000;
 
 server.listen(PORT, HOST, () => {
-  const displayHost = HOST.includes(':') && !HOST.startsWith('[') ? `[${HOST}]` : HOST;
-  console.log(`MarkBridge server running at http://${displayHost}:${PORT}/?token=${AUTH_TOKEN}`);
-  console.log('Open that URL once to pair the web UI; API clients send Authorization: Bearer <token>.');
+  const loopbackBind = ['127.0.0.1', '::1', 'localhost'].includes(HOST);
+  const extraHosts = [...ALLOWED_HOSTS].filter((h) => !['localhost', '127.0.0.1', '::1'].includes(h));
+  console.log(`MarkBridge server listening on ${HOST}:${PORT} (allowed hosts: ${[...ALLOWED_HOSTS].join(', ')})`);
+  if (loopbackBind) {
+    // Pairing URL with the token is only printed for loopback binds, where
+    // the log is on the same machine as the only possible client.
+    console.log(`Open http://127.0.0.1:${PORT}/?token=${AUTH_TOKEN} once to pair the web UI.`);
+  } else {
+    // Non-loopback: never print the token (it would land in service logs).
+    console.log('Token not printed for non-loopback binds; read it from the data directory token file (or MARKBRIDGE_TOKEN).');
+    if (!extraHosts.length) {
+      console.warn('WARNING: bound beyond loopback but MARKBRIDGE_ALLOWED_HOSTS is empty — LAN/Tailscale clients will get 403. Set MARKBRIDGE_ALLOWED_HOSTS to the hostname/IP clients will use.');
+    }
+    console.warn('Plain HTTP + bearer token is the LAN/Tailscale model. Do NOT expose this port to the internet without a TLS reverse proxy.');
+  }
+  console.log('API clients send Authorization: Bearer <token>.');
 });

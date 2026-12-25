@@ -1,4 +1,4 @@
-import { api, detectBrowserKind } from '../lib/sync-core.js';
+import { api, CHROMIUM_KINDS, detectBrowserKind } from '../lib/sync-core.js';
 
 const browserKind = detectBrowserKind();
 let profilesCache = [];
@@ -64,7 +64,12 @@ function isCustomProfile(profile) {
 }
 
 function profileMatchesBrowser(profile) {
-  return isCustomProfile(profile) || profile?.browserKind === browserKind;
+  if (isCustomProfile(profile)) return true;
+  if (profile?.browserKind === browserKind) return true;
+  // Chromium-family browsers share the bookmarks API and tree shape, and
+  // some (Arc) cannot be detected reliably — family profiles stay visible
+  // and selectable. Firefox <-> Chromium is the mismatch that matters.
+  return CHROMIUM_KINDS.has(browserKind) && CHROMIUM_KINDS.has(profile?.browserKind);
 }
 
 function selectedProfile() {
@@ -173,7 +178,20 @@ async function fetchProfiles(serverUrl, serverToken) {
     return true;
   } catch (err) {
     dot.className = 'status-dot is-err';
-    setStatus(`Could not reach backend: ${err.message}`, 'err');
+    // Common first-run case on LAN/Tailscale: the optional host permission
+    // for this origin has not been granted yet, so fetch fails outright.
+    // Connect is the user gesture that requests it.
+    let hint = '';
+    try {
+      const { parsed } = validateServerUrl(serverUrl);
+      if (parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
+        const granted = await api.permissions.contains({
+          origins: [`${parsed.protocol}//${parsed.hostname}/*`],
+        });
+        if (!granted) hint = ' Host permission for this server is not granted yet — click Connect and approve the browser prompt.';
+      }
+    } catch { /* hint is best-effort */ }
+    setStatus(`Could not reach backend: ${err.message}${hint}`, 'err');
     return false;
   }
 }

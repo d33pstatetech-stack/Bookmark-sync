@@ -11,6 +11,7 @@
     "start": "node server.js",
     "dev": "node --watch server.js",
     "cli": "node cli/sync-file.mjs",
+    "icons": "node scripts/generate-icons.mjs",
     "test": "node --test test/*.test.js"
   }
 }

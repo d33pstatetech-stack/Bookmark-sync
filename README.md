@@ -78,23 +78,67 @@ to a browser profile.
   grouping/sorting, bulk-add into profile folders. Editing/deleting a deduped card
   affects only the named profile's copy.
 
+## Hosting (home network / Tailscale / VPS)
+
+MarkBridge is designed to run on **your own always-on machine at home**, reached
+over your LAN or — recommended — **Tailscale**, so your bookmarks never live on
+someone else's server and nothing is exposed to the internet. A VPS works too,
+but only behind a TLS reverse proxy (see below).
+
+By default the server binds `127.0.0.1` and only accepts `localhost` /
+`127.0.0.1` / `[::1]` in the `Host` header (DNS-rebinding protection). For
+LAN/Tailscale access you must set **both**:
+
+```bash
+HOST=0.0.0.0 \
+MARKBRIDGE_ALLOWED_HOSTS=myserver.tail1234.ts.net,192.168.1.50 \
+node server.js
+```
+
+- `HOST=0.0.0.0` listens on all interfaces (or bind one specific LAN/Tailscale IP).
+- `MARKBRIDGE_ALLOWED_HOSTS` is a comma-separated allowlist of the exact
+  hostnames/IPs clients will use (your Tailscale MagicDNS name and/or LAN IP).
+  It extends both the `Host` check and the CORS origin allowlist. No wildcards;
+  anything not listed gets `403`.
+- The bearer token is still required on every `/api/*` request. On non-loopback
+  binds the token is **not** printed to the log — read it from `data/token`.
+- Plain HTTP + token is the accepted model on a trusted LAN or inside Tailscale
+  (Tailscale encrypts transport itself). **Never expose the port directly to
+  the internet**: the token and your bookmarks would cross it in cleartext.
+  Internet/VPS hosting requires a TLS reverse proxy (e.g. Caddy) in front, with
+  the public hostname in `MARKBRIDGE_ALLOWED_HOSTS`.
+
+Full guides: **[deploy/README.md](deploy/README.md)** (systemd / Windows /
+launchd autostart, Tailscale, Caddy/TLS, firewall, backup, updating) and
+**[AGENT-SETUP.md](AGENT-SETUP.md)** (end-to-end setup instructions written for
+an AI agent, with all decisions front-loaded as a Q&A).
+
 ## Loading the Browser Add-on
+
+Full per-browser walkthrough (including popup configuration and the
+push-first sequence): [AGENT-SETUP.md](AGENT-SETUP.md#d-browser-add-on-per-browser).
 
 ### Chrome / Edge / Brave / Arc / Vivaldi
 1. Open `chrome://extensions` (or the equivalent), enable **Developer mode**.
 2. Click **Load unpacked** and select `markbridge/extension`.
-3. Open the MarkBridge popup, enter the server URL (default `http://localhost:3847`)
-   **and the access token** printed at server startup, click **Connect**, select this
-   browser's profile, then **Push My Bookmarks** first (captures your original backup)
-   before ever pulling.
+3. Open the MarkBridge popup, enter the server URL (default `http://localhost:3847`;
+   for LAN/Tailscale use e.g. `http://myserver.tail1234.ts.net:3847`) **and the
+   access token** (printed at startup for loopback binds; otherwise in
+   `data/token` on the server), click **Connect** — for non-localhost URLs the
+   browser will prompt to grant the extension access to that host; approve it —
+   select this browser's profile, then **Push My Bookmarks** first (captures
+   your original backup) before ever pulling. Auto-pull is **off** by default.
 
-> Note: the extension icon PNGs (`extension/icons/`) are binary files; if you obtained
-> this repo through a text-only channel they may be missing — drop in any 16/48/128px
-> PNGs with those names, or remove the `icons` block from the manifests.
+> Note: the extension icon PNGs (`extension/icons/`) are binary files; if you
+> obtained this repo through a text-only channel they may be missing, and the
+> browser will refuse to load the extension without them. Regenerate with
+> `npm run icons` (zero-dependency; writes `icon-16/48/128.png`).
 
 ### Firefox
-Copy `extension/manifest.firefox.json` over `manifest.json`, or load via
-`about:debugging#/runtime/this-firefox` → **Load Temporary Add-on**.
+Load via `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** →
+select `extension/manifest.firefox.json`. Temporary add-ons are removed when
+Firefox restarts; a permanent install requires Mozilla (AMO) signing — see
+[AGENT-SETUP.md](AGENT-SETUP.md#d-browser-add-on-per-browser).
 
 ## Direct Native File Replacement CLI
 

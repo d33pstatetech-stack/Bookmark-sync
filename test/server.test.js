@@ -107,6 +107,62 @@ test('push/pull, empty rejection, version conflict, unsafe URL dropped', async (
   assert.equal((await conflict.json()).code, 'VERSION_CONFLICT');
 });
 
+test('MARKBRIDGE_ALLOWED_HOSTS extends Host + CORS allowlists', async () => {
+  const port2 = 39872;
+  const dir2 = mkdtempSync(join(tmpdir(), 'markbridge-test-hosts-'));
+  const proc2 = spawn(process.execPath, ['server.js'], {
+    cwd: root,
+    env: {
+      ...process.env,
+      PORT: String(port2),
+      HOST: '0.0.0.0',
+      MARKBRIDGE_TOKEN: TOKEN,
+      MARKBRIDGE_DATA_DIR: dir2,
+      // Scheme/port/bracket forms must normalize; junk and wildcards ignored.
+      MARKBRIDGE_ALLOWED_HOSTS: 'http://myserver.tail1234.ts.net:3847, 192.168.1.50, [fd7a::1], *, bad host!',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const rawCall = ({ host, origin } = {}) => new Promise((resolve, reject) => {
+    const headers = { Authorization: `Bearer ${TOKEN}` };
+    if (host) headers.Host = host;
+    if (origin) headers.Origin = origin;
+    const r = request({ host: '127.0.0.1', port: port2, path: '/api/health', headers },
+      res => {
+        res.resume();
+        res.on('end', () => resolve({
+          status: res.statusCode,
+          acao: res.headers['access-control-allow-origin'] || null,
+        }));
+      });
+    r.on('error', reject); r.end();
+  });
+  try {
+    for (let i = 0; i < 50; i++) {
+      try { if ((await rawCall({ host: 'localhost' })).status === 200) break; } catch { /* not up */ }
+      await new Promise(r => setTimeout(r, 100));
+    }
+    // Allowlisted LAN/Tailscale hosts pass, with or without port.
+    assert.equal((await rawCall({ host: 'myserver.tail1234.ts.net:3847' })).status, 200);
+    assert.equal((await rawCall({ host: '192.168.1.50:3847' })).status, 200);
+    assert.equal((await rawCall({ host: '[fd7a::1]:3847' })).status, 200);
+    // Non-allowlisted hosts still 403 (wildcard entry must not widen).
+    assert.equal((await rawCall({ host: 'evil.example' })).status, 403);
+    assert.equal((await rawCall({ host: 'other.tail1234.ts.net' })).status, 403);
+    // CORS reflects http/https origins on allowlisted hosts only.
+    const lan = await rawCall({ host: '192.168.1.50', origin: 'http://192.168.1.50:3847' });
+    assert.equal(lan.acao, 'http://192.168.1.50:3847');
+    const ts = await rawCall({ host: 'myserver.tail1234.ts.net', origin: 'https://myserver.tail1234.ts.net' });
+    assert.equal(ts.acao, 'https://myserver.tail1234.ts.net');
+    const evil = await rawCall({ host: '192.168.1.50', origin: 'http://evil.example' });
+    assert.equal(evil.status, 403);
+    assert.equal(evil.acao, null);
+  } finally {
+    proc2.kill('SIGTERM');
+    rmSync(dir2, { recursive: true, force: true });
+  }
+});
+
 test('security headers present, no sourcePath in list', async () => {
   const r = await call('/api/profiles');
   assert.match(r.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);

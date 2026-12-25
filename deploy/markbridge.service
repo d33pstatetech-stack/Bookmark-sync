@@ -1,0 +1,94 @@
+# MarkBridge — systemd unit (example)
+#
+# Install:
+#   1. Edit every line marked EDIT below.
+#   2. sudo cp deploy/markbridge.service /etc/systemd/system/markbridge.service
+#   3. sudo systemctl daemon-reload
+#   4. sudo systemctl enable --now markbridge
+#   5. journalctl -u markbridge -f        # logs
+#
+# Runs as a dedicated, unprivileged user. Create one first if needed:
+#   sudo useradd --system --home /opt/markbridge --shell /usr/sbin/nologin markbridge
+#   sudo mkdir -p /var/lib/markbridge
+#   sudo chown markbridge:markbridge /var/lib/markbridge
+# (Or run it as your own user from your home directory — see the ProtectHome
+# note near the bottom, and change User/WorkingDirectory/ReadWritePaths.)
+
+[Unit]
+Description=MarkBridge bookmark sync server
+Documentation=https://github.com/EDIT/markbridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# EDIT: user the server runs as (dedicated system user recommended).
+User=markbridge
+Group=markbridge
+
+# EDIT: absolute path to the MarkBridge checkout (contains server.js).
+WorkingDirectory=/opt/markbridge
+
+# EDIT: absolute path to Node >= 22.5 (`command -v node`). systemd does not
+# search your shell PATH, so this must be a full path.
+ExecStart=/usr/bin/node server.js
+
+# --- Configuration -----------------------------------------------------------
+# Bind address. 127.0.0.1 = this machine only (default, safest).
+# For LAN/Tailscale access set HOST=0.0.0.0 (all interfaces) or the machine's
+# LAN/Tailscale IP, AND list every hostname/IP clients will use in
+# MARKBRIDGE_ALLOWED_HOSTS — both must be set; see deploy/README.md.
+Environment=HOST=127.0.0.1
+# EDIT (optional): port. Default 3847.
+Environment=PORT=3847
+# EDIT: comma-separated hostnames/IPs clients connect with, e.g.
+#   Environment=MARKBRIDGE_ALLOWED_HOSTS=myhost.tail1234.ts.net,192.168.1.50
+# Loopback (localhost, 127.0.0.1, ::1) is always allowed. Leave empty for
+# loopback-only.
+Environment=MARKBRIDGE_ALLOWED_HOSTS=
+# EDIT: where the database + token live. Must be writable by User above and
+# listed in ReadWritePaths below.
+Environment=MARKBRIDGE_DATA_DIR=/var/lib/markbridge
+# Optional: pin the bearer token instead of the generated data/token file.
+# Prefer the generated file (mode 0600); if you set this, protect this unit
+# file's permissions (chmod 600) since the token is then readable in it.
+#Environment=MARKBRIDGE_TOKEN=EDIT-replace-with-a-long-random-token
+# Optional: seed sample profiles on first run only. Remove after first start.
+#Environment=MARKBRIDGE_SEED=1
+
+Restart=on-failure
+RestartSec=5
+
+# Logging goes to the journal: journalctl -u markbridge
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=markbridge
+
+# --- Hardening ---------------------------------------------------------------
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+# EDIT: must include MARKBRIDGE_DATA_DIR (ProtectSystem=strict makes the rest
+# of the filesystem read-only to the service).
+ReadWritePaths=/var/lib/markbridge
+# ProtectHome: `true` hides /home entirely. That is correct for the
+# /opt/markbridge + /var/lib/markbridge layout above, but it BREAKS the
+# service if WorkingDirectory or MARKBRIDGE_DATA_DIR is under /home — in that
+# case use ProtectHome=read-only (and add the data dir to ReadWritePaths),
+# or drop the line.
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+# Node needs to bind a TCP port and make outbound connections only for
+# itself; AF_UNIX is kept for completeness. Tighten further if you like.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

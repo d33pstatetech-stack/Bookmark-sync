@@ -30,12 +30,19 @@ export function detectBrowserKind() {
   const ua = navigator.userAgent || '';
   if (/Edg\//.test(ua)) return 'edge';
   if (/Firefox\//.test(ua)) return 'firefox';
+  if (/Vivaldi\//.test(ua)) return 'vivaldi';
+  // Brave's UA is indistinguishable from Chrome's; navigator.brave is the
+  // supported signal. Arc has no reliable signal and reports as 'chrome' —
+  // the popup treats Chromium-family kinds as interchangeable for profile
+  // filtering, so Arc users can still select an 'arc' profile.
+  if (navigator.brave) return 'brave';
   if (/OPR\//.test(ua)) return 'chrome';
-  if (/Brave/i.test(ua)) return 'brave';
   if (/Chrome\//.test(ua)) return 'chrome';
   if (/Safari\//.test(ua)) return 'safari';
   return 'chrome';
 }
+
+export const CHROMIUM_KINDS = new Set(['chrome', 'edge', 'brave', 'arc', 'vivaldi']);
 
 // ---------------------------------------------------------------------------
 // Root classification: id/guid primary, folderType next, title fallback.
