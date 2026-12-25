@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <title>MarkBridge Sync</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="hdr">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">M</span>
+      <div>
+        <h1>MarkBridge</h1>
+        <p class="sub">Native Bookmarks Bar Sync</p>
+      </div>
+    </div>
+    <span class="status-dot" id="conn-dot" title="Connection status"></span>
+  </header>
+
+  <main class="main">
+    <div class="field">
+      <label for="server-url">Backend URL</label>
+      <div class="row">
+        <input type="url" id="server-url" placeholder="http://localhost:3847">
+        <button type="button" id="btn-connect" class="btn btn-sm">Connect</button>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="profile-select">This Browser's Profile</label>
+      <select id="profile-select">
+        <option value="">Click Connect to load profiles...</option>
+      </select>
+    </div>
+
+    <div class="summary-card" id="summary-card">
+      <div class="sum-row"><span>Local bar</span><strong id="local-count">—</strong></div>
+      <div class="sum-row"><span>Sync pulls</span><strong id="target-name">—</strong></div>
+      <div class="sum-row"><span>Last action</span><strong id="last-action">Never</strong></div>
+    </div>
+
+    <div class="actions">
+      <button type="button" id="btn-push" class="btn btn-secondary">Push My Bookmarks (Backup)</button>
+      <button type="button" id="btn-pull" class="btn btn-primary">Pull &amp; Replace Bookmarks Bar</button>
+      <button type="button" id="btn-restore" class="btn btn-ghost">Restore Local Safety Backup</button>
+    </div>
+
+    <label class="toggle-row">
+      <input type="checkbox" id="auto-sync-cb">
+      <span>Auto-pull every 15 minutes</span>
+    </label>
+
+    <div class="message" id="status-msg" role="status" aria-live="polite" hidden></div>
+  </main>
+
+  <footer class="ftr">
+    <button type="button" id="btn-open-web" class="link-btn">Open Web Manager &rarr;</button>
+  </footer>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
