@@ -1,5 +1,7 @@
 import { ICONS, escapeHtml, favHtml, getDomain } from './icons.js';
 import {
+  ROOTS,
+  ROOT_LABELS,
   collectDescendantBookmarks,
   collectUrls,
   countTree,
@@ -10,19 +12,36 @@ import {
 } from './tree.js';
 import { renderBrowserMockup } from './mockup.js';
 
+// Composite keys are JSON so IDs containing '::' cannot collide.
+const keyOf = (a, b) => JSON.stringify([a, b ?? '']);
+const destKey = (root, folderId) => JSON.stringify([root, folderId || '']);
+function parseDest(value) {
+  try {
+    const [root, folderId] = JSON.parse(value);
+    return { root: ROOTS.includes(root) ? root : 'bar', folderId: folderId || null };
+  } catch {
+    return { root: 'bar', folderId: null };
+  }
+}
+
 const bState = {
   sourceProfileId: 'all',
   sourceSearch: '',
-  checked: new Map(),           // key: `${profileId}::${bm.id}` -> bookmark object
-  expandedSource: new Set(),    // folder IDs
-  expandedTarget: new Set(),    // target folder IDs
-  targetDest: 'bar::',          // `${rootKey}::${folderId || ''}`
+  checked: new Map(),           // key: JSON.stringify([profileId, bmId]) -> bookmark object
+  expandedSource: new Set(),    // JSON.stringify([profileId, folderId])
+  expandedTarget: null,         // null = first visit (auto-expand); Set afterwards, even if empty
+  expandedForProfileId: null,
+  targetDest: destKey('bar', ''), // JSON.stringify([rootKey, folderId])
   viewMode: 'builder',          // 'builder' | 'split'
   draggingTargetId: null,
 };
 
 export function resetBuilderDestination() {
-  bState.targetDest = 'bar::';
+  bState.targetDest = destKey('bar', '');
+}
+
+export function clearBuilderChecked() {
+  bState.checked.clear();
 }
 
 export function renderProfileBuilder(container, props) {
@@ -36,7 +55,6 @@ export function renderProfileBuilder(container, props) {
     sourceTrees,        // Map<profileId, tree>
     onSwitchTarget,
     onNewCustomProfile,
-    onChangeSourceProfile,
     onMutateTarget,
     onAddFolder,
     onAddBookmark,
@@ -48,6 +66,7 @@ export function renderProfileBuilder(container, props) {
     onExport,
     onOpenSnapshots,
     onOpenSyncBind,
+    saving = false,
   } = props;
   const browserProfiles = profiles.filter((p) => p.type === 'browser');
   const customProfiles = profiles.filter((p) => p.type === 'custom');
@@ -68,17 +87,23 @@ export function renderProfileBuilder(container, props) {
     return;
   }
 
-  // Expand top-level source & target folders by default on first visit
-  if (bState.expandedTarget.size === 0) {
-    for (const n of activeTree.bar || []) {
-      if (n.type === 'folder') bState.expandedTarget.add(n.id);
+  // Expand top-level target folders on first visit / profile switch only;
+  // an empty Set afterwards means the user collapsed everything — keep it.
+  if (bState.expandedTarget === null || bState.expandedForProfileId !== activeProfile.id) {
+    bState.expandedTarget = new Set();
+    bState.expandedForProfileId = activeProfile.id;
+    for (const root of ROOTS) {
+      for (const n of activeTree[root] || []) {
+        if (n.type === 'folder') bState.expandedTarget.add(n.id);
+      }
     }
   }
 
   const existingUrls = collectUrls(activeTree);
   const folders = listFolders(activeTree);
-  const destExists = bState.targetDest.endsWith('::') || folders.some((f) => `${f.rootKey}::${f.id}` === bState.targetDest);
-  if (!destExists) bState.targetDest = 'bar::';
+  const dest = parseDest(bState.targetDest);
+  const destExists = !dest.folderId || folders.some((f) => f.rootKey === dest.root && f.id === dest.folderId);
+  if (!destExists) bState.targetDest = destKey('bar', '');
 
   const counts = countTree(activeTree);
   const checkedCount = bState.checked.size;
@@ -101,16 +126,16 @@ export function renderProfileBuilder(container, props) {
     if (node.type === 'folder') {
       const descendants = collectDescendantBookmarks(node).filter(matchesQuery);
       if (query && descendants.length === 0) return '';
-      const folderKey = `${srcProfile.id}::${node.id}`;
+      const folderKey = keyOf(srcProfile.id, node.id);
       const expanded = query ? true : bState.expandedSource.has(folderKey);
-      const checkedInFolder = descendants.filter((b) => bState.checked.has(`${srcProfile.id}::${b.id}`)).length;
+      const checkedInFolder = descendants.filter((b) => bState.checked.has(keyOf(srcProfile.id, b.id))).length;
       const allChecked = descendants.length > 0 && checkedInFolder === descendants.length;
       const someChecked = checkedInFolder > 0 && checkedInFolder < descendants.length;
 
       return `
         <div class="picker-folder">
           <div class="picker-row">
-            <button type="button" class="picker-toggle" data-src-toggle="${escapeHtml(folderKey)}" aria-label="${expanded ? 'Collapse' : 'Expand'} ${escapeHtml(node.title)}">
+            <button type="button" class="picker-toggle" data-src-toggle="${escapeHtml(folderKey)}" aria-expanded="${expanded}" aria-label="${expanded ? 'Collapse' : 'Expand'} ${escapeHtml(node.title)}">
               ${expanded ? ICONS.chevronDown : ICONS.chevronRight}
             </button>
             <input type="checkbox" class="js-src-folder-cb" data-folder-key="${escapeHtml(folderKey)}" data-src-profile="${escapeHtml(srcProfile.id)}" data-folder-id="${escapeHtml(node.id)}" data-indeterminate="${someChecked ? '1' : '0'}" ${allChecked ? 'checked' : ''} aria-label="Select all in ${escapeHtml(node.title)}">
@@ -126,7 +151,7 @@ export function renderProfileBuilder(container, props) {
     }
 
     if (!matchesQuery(node)) return '';
-    const key = `${srcProfile.id}::${node.id}`;
+    const key = keyOf(srcProfile.id, node.id);
     const isChecked = bState.checked.has(key);
     const normUrl = (node.url || '').replace(/\/+$/, '').toLowerCase();
     const inTarget = existingUrls.has(normUrl);
@@ -148,17 +173,20 @@ export function renderProfileBuilder(container, props) {
   const sourceListHtml = chosenSources.map((sp) => {
     const t = sourceTrees.get(sp.id);
     if (!t) return '';
-    const barHtml = (t.bar || []).map((n) => renderSourceNode(n, sp)).join('');
-    const otherHtml = (t.other || []).map((n) => renderSourceNode(n, sp)).join('');
-    if (!barHtml && !otherHtml) return '';
+    const sections = ROOTS.map((root) => ({
+      root,
+      html: (t[root] || []).map((n) => renderSourceNode(n, sp)).join(''),
+    })).filter((sec) => sec.html);
+    if (!sections.length) return '';
     return `
       <div class="root-section">
         <div class="root-section-head">
           <span>${escapeHtml(sp.name)}</span>
           <span>${sp.bookmarkCount}</span>
         </div>
-        ${barHtml}
-        ${otherHtml ? `<div style="margin-top:6px;padding-inline-start:6px;font-size:10.5px;color:var(--text-muted);text-transform:uppercase;">Other</div>${otherHtml}` : ''}
+        ${sections.map((sec, i) => `
+          ${i > 0 || sec.root !== 'bar' ? `<div style="margin-top:6px;padding-inline-start:6px;font-size:10.5px;color:var(--text-muted);text-transform:uppercase;">${escapeHtml(ROOT_LABELS[sec.root])}</div>` : ''}
+          ${sec.html}`).join('')}
       </div>
     `;
   }).join('') || `<div class="empty-state"><strong>No matching bookmarks</strong>Try clearing your search or choosing another browser profile.</div>`;
@@ -169,7 +197,7 @@ export function renderProfileBuilder(container, props) {
       return `
         <div class="picker-folder">
           <div class="editor-row" draggable="true" data-tgt-id="${escapeHtml(node.id)}" data-tgt-type="folder" data-tgt-root="${rootKey}">
-            <button type="button" class="picker-toggle" data-tgt-toggle="${escapeHtml(node.id)}" aria-label="${expanded ? 'Collapse' : 'Expand'} ${escapeHtml(node.title)}">
+            <button type="button" class="picker-toggle" data-tgt-toggle="${escapeHtml(node.id)}" aria-expanded="${expanded}" aria-label="${expanded ? 'Collapse' : 'Expand'} ${escapeHtml(node.title)}">
               ${expanded ? ICONS.chevronDown : ICONS.chevronRight}
             </button>
             <span class="folder-icon">${ICONS.folder}</span>
@@ -178,12 +206,12 @@ export function renderProfileBuilder(container, props) {
               <span class="picker-sub">${(node.children || []).length} item${(node.children || []).length === 1 ? '' : 's'}</span>
             </div>
             <div class="editor-row-actions">
-              <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="add-subfolder" data-id="${escapeHtml(node.id)}" data-root="${rootKey}" title="Add subfolder">${ICONS.folderPlus}</button>
-              <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="add-bm" data-id="${escapeHtml(node.id)}" data-root="${rootKey}" title="Add bookmark inside">${ICONS.plus}</button>
-              <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="up" data-id="${escapeHtml(node.id)}" title="Move up">${ICONS.up}</button>
-              <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="down" data-id="${escapeHtml(node.id)}" title="Move down">${ICONS.down}</button>
-              <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="edit" data-id="${escapeHtml(node.id)}" title="Rename folder">${ICONS.edit}</button>
-              <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="delete" data-id="${escapeHtml(node.id)}" title="Delete folder">${ICONS.trash}</button>
+              <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="add-subfolder" data-id="${escapeHtml(node.id)}" data-root="${rootKey}" title="Add subfolder" aria-label="Add subfolder: ${escapeHtml(node.title)}">${ICONS.folderPlus}</button>
+              <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="add-bm" data-id="${escapeHtml(node.id)}" data-root="${rootKey}" title="Add bookmark inside" aria-label="Add bookmark inside: ${escapeHtml(node.title)}">${ICONS.plus}</button>
+              <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="up" data-id="${escapeHtml(node.id)}" title="Move up" aria-label="Move up: ${escapeHtml(node.title)}">${ICONS.up}</button>
+              <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="down" data-id="${escapeHtml(node.id)}" title="Move down" aria-label="Move down: ${escapeHtml(node.title)}">${ICONS.down}</button>
+              <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="edit" data-id="${escapeHtml(node.id)}" title="Rename folder" aria-label="Rename folder: ${escapeHtml(node.title)}">${ICONS.edit}</button>
+              <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="delete" data-id="${escapeHtml(node.id)}" title="Delete folder" aria-label="Delete folder: ${escapeHtml(node.title)}">${ICONS.trash}</button>
             </div>
           </div>
           ${expanded ? `
@@ -206,10 +234,10 @@ export function renderProfileBuilder(container, props) {
           <span class="picker-sub">${escapeHtml(getDomain(node.url))}${node.category ? ` · ${escapeHtml(node.category)}` : ''}</span>
         </div>
         <div class="editor-row-actions">
-          <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="up" data-id="${escapeHtml(node.id)}" title="Move up">${ICONS.up}</button>
-          <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="down" data-id="${escapeHtml(node.id)}" title="Move down">${ICONS.down}</button>
-          <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="edit" data-id="${escapeHtml(node.id)}" title="Edit bookmark">${ICONS.edit}</button>
-          <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="delete" data-id="${escapeHtml(node.id)}" title="Remove bookmark">${ICONS.trash}</button>
+          <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="up" data-id="${escapeHtml(node.id)}" title="Move up" aria-label="Move up: ${escapeHtml(node.title)}">${ICONS.up}</button>
+          <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="down" data-id="${escapeHtml(node.id)}" title="Move down" aria-label="Move down: ${escapeHtml(node.title)}">${ICONS.down}</button>
+          <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="edit" data-id="${escapeHtml(node.id)}" title="Edit bookmark" aria-label="Edit bookmark: ${escapeHtml(node.title)}">${ICONS.edit}</button>
+          <button type="button" class="btn btn-icon sm btn-ghost" data-tgt-act="delete" data-id="${escapeHtml(node.id)}" title="Remove bookmark" aria-label="Remove bookmark: ${escapeHtml(node.title)}">${ICONS.trash}</button>
         </div>
       </div>
     `;
@@ -223,8 +251,8 @@ export function renderProfileBuilder(container, props) {
       </div>
       <div class="header-actions">
         <div class="segmented" role="group" aria-label="Builder layout">
-          <button type="button" data-bmode="builder" class="${bState.viewMode === 'builder' ? 'is-active' : ''}">2-Pane Builder</button>
-          <button type="button" data-bmode="split" class="${bState.viewMode === 'split' ? 'is-active' : ''}">Split + Live Mockup</button>
+          <button type="button" data-bmode="builder" aria-pressed="${bState.viewMode === 'builder'}" class="${bState.viewMode === 'builder' ? 'is-active' : ''}">2-Pane Builder</button>
+          <button type="button" data-bmode="split" aria-pressed="${bState.viewMode === 'split'}" class="${bState.viewMode === 'split' ? 'is-active' : ''}">Split + Live Mockup</button>
         </div>
         <button type="button" class="btn" id="btn-builder-new-custom">${ICONS.plus}<span>New Custom Profile</span></button>
       </div>
@@ -248,7 +276,7 @@ export function renderProfileBuilder(container, props) {
         <button type="button" class="btn btn-sm" id="btn-b-snaps">${ICONS.history}<span>Snapshots</span></button>
         <button type="button" class="btn btn-sm" id="btn-b-export">${ICONS.download}<span>Export File</span></button>
         <button type="button" class="btn btn-sm" id="btn-b-sync-browser">${ICONS.sync}<span>Sync to Browser</span></button>
-        <button type="button" class="btn btn-sm btn-primary" id="btn-b-save">${ICONS.save}<span>${dirty ? 'Save Changes*' : 'Saved'}</span></button>
+        <button type="button" class="btn btn-sm btn-primary" id="btn-b-save" ${saving ? 'disabled' : ''}>${ICONS.save}<span>${saving ? 'Saving…' : dirty ? 'Save Changes*' : 'Saved'}</span></button>
       </div>
     </div>
 
@@ -278,10 +306,10 @@ export function renderProfileBuilder(container, props) {
 
         <div class="pane-footer">
           <select id="builder-dest-folder" class="select" style="flex:1;min-width:145px;" aria-label="Destination folder in custom profile">
-            <option value="bar::" ${bState.targetDest === 'bar::' ? 'selected' : ''}>Root: Bookmarks Bar</option>
-            ${folders.filter((f) => f.rootKey === 'bar').map((f) => `<option value="bar::${escapeHtml(f.id)}" ${bState.targetDest === `bar::${f.id}` ? 'selected' : ''}>${'— '.repeat(f.depth + 1)}${escapeHtml(f.title)}</option>`).join('')}
-            <option value="other::" ${bState.targetDest === 'other::' ? 'selected' : ''}>Root: Other Bookmarks</option>
-            ${folders.filter((f) => f.rootKey === 'other').map((f) => `<option value="other::${escapeHtml(f.id)}" ${bState.targetDest === `other::${f.id}` ? 'selected' : ''}>${'— '.repeat(f.depth + 1)}${escapeHtml(f.title)}</option>`).join('')}
+            ${ROOTS.map((root) => `
+              <option value="${escapeHtml(destKey(root, ''))}" ${bState.targetDest === destKey(root, '') ? 'selected' : ''}>Root: ${escapeHtml(ROOT_LABELS[root])}</option>
+              ${folders.filter((f) => f.rootKey === root).map((f) => `<option value="${escapeHtml(destKey(root, f.id))}" ${bState.targetDest === destKey(root, f.id) ? 'selected' : ''}>${'— '.repeat(f.depth + 1)}${escapeHtml(f.title)}</option>`).join('')}
+            `).join('')}
           </select>
           <button type="button" class="btn btn-sm btn-primary" id="btn-add-checked" ${checkedCount === 0 ? 'disabled' : ''}>
             ${ICONS.plus}<span>Add Selected (${checkedCount})</span>
@@ -303,21 +331,14 @@ export function renderProfileBuilder(container, props) {
         </div>
 
         <div class="pane-body" id="builder-target-tree">
+          ${ROOTS.map((root) => `
           <div class="root-section">
             <div class="root-section-head">
-              <span>Bookmarks Bar</span>
-              <button type="button" class="btn btn-xs btn-ghost" data-add-root-folder="bar">${ICONS.folderPlus}<span>New Folder</span></button>
+              <span>${escapeHtml(ROOT_LABELS[root])}</span>
+              <button type="button" class="btn btn-xs btn-ghost" data-add-root-folder="${root}">${ICONS.folderPlus}<span>New Folder</span></button>
             </div>
-            ${renderTargetNodes(activeTree.bar, 'bar') || `<div class="drop-zone-empty" data-root-drop-tgt="bar">Check bookmarks on the left and click Add Selected, or drag items here.</div>`}
-          </div>
-
-          <div class="root-section">
-            <div class="root-section-head">
-              <span>Other Bookmarks</span>
-              <button type="button" class="btn btn-xs btn-ghost" data-add-root-folder="other">${ICONS.folderPlus}<span>New Folder</span></button>
-            </div>
-            ${renderTargetNodes(activeTree.other, 'other') || `<div class="drop-zone-empty" data-root-drop-tgt="other">Drag items here for overflow / non-bar bookmarks.</div>`}
-          </div>
+            ${renderTargetNodes(activeTree[root], root) || `<div class="drop-zone-empty" data-root-drop-tgt="${root}">${root === 'bar' ? 'Check bookmarks on the left and click Add Selected, or drag items here.' : `Empty — drag items here or add to ${escapeHtml(ROOT_LABELS[root])}.`}</div>`}
+          </div>`).join('')}
         </div>
       </div>
 
@@ -342,7 +363,6 @@ export function renderProfileBuilder(container, props) {
         onAddBookmark,
         onAddFolder,
         onEditNode,
-        onDeleteNode,
         onSave,
         onExport,
         onUndo,
@@ -350,6 +370,7 @@ export function renderProfileBuilder(container, props) {
         canUndo,
         canRedo,
         dirty,
+        saving,
       });
     }
   }
@@ -364,9 +385,9 @@ export function renderProfileBuilder(container, props) {
   });
 
   container.querySelector('#btn-builder-new-custom')?.addEventListener('click', onNewCustomProfile);
-  container.querySelector('#builder-target-select')?.addEventListener('change', (e) => {
-    bState.expandedTarget.clear();
-    onSwitchTarget(e.target.value);
+  container.querySelector('#builder-target-select')?.addEventListener('change', async (e) => {
+    const ok = await onSwitchTarget(e.target.value);
+    if (!ok) renderProfileBuilder(container, currentArgs); // revert select to active profile
   });
   container.querySelector('#btn-b-undo')?.addEventListener('click', onUndo);
   container.querySelector('#btn-b-redo')?.addEventListener('click', onRedo);
@@ -378,7 +399,6 @@ export function renderProfileBuilder(container, props) {
   // Source picker bindings
   container.querySelector('#builder-source-select')?.addEventListener('change', (e) => {
     bState.sourceProfileId = e.target.value;
-    onChangeSourceProfile?.(e.target.value);
     renderProfileBuilder(container, currentArgs);
   });
 
@@ -426,7 +446,7 @@ export function renderProfileBuilder(container, props) {
       if (!loc?.node) return;
       const items = collectDescendantBookmarks(loc.node).filter(matchesQuery);
       for (const bm of items) {
-        const key = `${srcId}::${bm.id}`;
+        const key = keyOf(srcId, bm.id);
         if (cb.checked) bState.checked.set(key, bm);
         else bState.checked.delete(key);
       }
@@ -445,21 +465,36 @@ export function renderProfileBuilder(container, props) {
 
   container.querySelector('#btn-add-checked')?.addEventListener('click', () => {
     if (bState.checked.size === 0) return;
-    const [rootKey, folderId] = bState.targetDest.split('::');
+    const { root: rootKey, folderId } = parseDest(bState.targetDest);
     const items = [...bState.checked.values()];
-    onMutateTarget((draft) => {
+    // Dedupe against the whole tree (all roots), not just the destination.
+    const seen = collectUrls(activeTree);
+    const toAdd = [];
+    let skipped = 0;
+    for (const item of items) {
+      const norm = (item.url || '').replace(/\/+$/, '').toLowerCase();
+      if (!norm || seen.has(norm)) { skipped++; continue; }
+      seen.add(norm);
+      toAdd.push(item);
+    }
+    const skipNote = skipped ? ` (${skipped} duplicate${skipped === 1 ? '' : 's'} skipped)` : '';
+    if (!toAdd.length) {
+      onMutateTarget(() => false, `Nothing added — all ${items.length} already in this profile${skipNote}`);
+      return; // keep selection so the user can pick another destination
+    }
+    const ok = onMutateTarget((draft) => {
       const destArr = (() => {
         if (folderId) {
           const loc = findNodeLocation(draft, folderId);
-          if (loc?.node?.type === 'folder') return loc.node.children;
+          if (loc?.node?.type === 'folder') {
+            if (!Array.isArray(loc.node.children)) loc.node.children = [];
+            return loc.node.children;
+          }
         }
-        return draft[rootKey] || draft.bar;
+        if (!Array.isArray(draft[rootKey])) draft[rootKey] = [];
+        return draft[rootKey];
       })();
-      const seen = new Set(destArr.filter((n) => n.type === 'bookmark').map((n) => n.url.toLowerCase()));
-      let added = 0;
-      for (const item of items) {
-        if (seen.has(item.url.toLowerCase())) continue;
-        seen.add(item.url.toLowerCase());
+      for (const item of toAdd) {
         destArr.push({
           id: `b_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`,
           type: 'bookmark',
@@ -469,12 +504,14 @@ export function renderProfileBuilder(container, props) {
           tags: item.tags ? [...item.tags] : [],
           dateAdded: Date.now(),
         });
-        added++;
       }
       if (folderId) bState.expandedTarget.add(folderId);
-      return added > 0;
-    }, `Added ${items.length} bookmark${items.length === 1 ? '' : 's'} to profile`);
-    bState.checked.clear();
+      return true;
+    }, `Added ${toAdd.length} bookmark${toAdd.length === 1 ? '' : 's'} to profile${skipNote}`);
+    if (ok) {
+      bState.checked.clear();
+      renderProfileBuilder(container, currentArgs);
+    }
   });
 
   // Target tree toolbar & row controls

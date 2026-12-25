@@ -1,5 +1,26 @@
+export const ROOTS = ['bar', 'other', 'mobile', 'menu'];
+
+export const ROOT_LABELS = {
+  bar: 'Bookmarks Bar',
+  other: 'Other Bookmarks',
+  mobile: 'Mobile Bookmarks',
+  menu: 'Bookmarks Menu',
+};
+
+export function isSafeBookmarkUrl(url) {
+  try {
+    return ['http:', 'https:', 'ftp:'].includes(new URL(String(url || '')).protocol);
+  } catch {
+    return false;
+  }
+}
+
 export function cloneTree(tree) {
-  return structuredClone(tree || { bar: [], other: [], mobile: [] });
+  const copy = structuredClone(tree || {});
+  for (const root of ROOTS) {
+    if (!Array.isArray(copy[root])) copy[root] = [];
+  }
+  return copy;
 }
 
 export function genClientId(prefix = 'n') {
@@ -19,9 +40,7 @@ export function countTree(tree) {
       }
     }
   };
-  walk(tree?.bar);
-  walk(tree?.other);
-  walk(tree?.mobile);
+  for (const root of ROOTS) walk(tree?.[root]);
   return { bookmarks, folders };
 }
 
@@ -33,9 +52,7 @@ export function collectUrls(tree) {
       else if (n.url) urls.add(n.url.replace(/\/+$/, '').toLowerCase());
     }
   };
-  walk(tree?.bar);
-  walk(tree?.other);
-  walk(tree?.mobile);
+  for (const root of ROOTS) walk(tree?.[root]);
   return urls;
 }
 
@@ -60,14 +77,12 @@ export function listFolders(tree) {
       }
     }
   };
-  walk(tree?.bar, 'bar', 0, '');
-  walk(tree?.other, 'other', 0, '');
-  walk(tree?.mobile, 'mobile', 0, '');
+  for (const root of ROOTS) walk(tree?.[root], root, 0, '');
   return result;
 }
 
 export function findNodeLocation(tree, nodeId) {
-  for (const rootKey of ['bar', 'other', 'mobile']) {
+  for (const rootKey of ROOTS) {
     const arr = tree?.[rootKey] || [];
     const found = findInArray(arr, nodeId, rootKey, null);
     if (found) return found;

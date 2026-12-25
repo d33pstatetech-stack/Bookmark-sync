@@ -1,0 +1,4 @@
+data/
+node_modules/
+*.markbridge.bak
+Bookmarks.markbridge.tmp*

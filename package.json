@@ -1,6 +1,6 @@
 {
   "name": "markbridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Cross-browser native bookmark sync server, web profile builder, browser bar mockup, MV3 extension, and native file sync CLI.",
   "type": "module",
   "private": true,
@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "cli": "node cli/sync-file.mjs"
+    "cli": "node cli/sync-file.mjs",
+    "test": "node --test test/*.test.js"
   }
 }

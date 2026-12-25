@@ -1,4 +1,4 @@
-import { api } from './api.js';
+import { api, hasToken } from './api.js';
 import {
   ICONS,
   browserDisplayName,
@@ -9,13 +9,14 @@ import {
 import {
   addNode,
   cloneTree,
+  collectUrls,
   findNodeLocation,
   genClientId,
   removeNode,
 } from './tree.js';
 import { closeMockupDropdown, renderBrowserMockup } from './mockup.js';
-import { renderProfileBuilder, resetBuilderDestination } from './builder.js';
-import { renderBookmarkBrowser } from './browser.js';
+import { clearBuilderChecked, renderProfileBuilder, resetBuilderDestination } from './builder.js';
+import { clearBrowserSelected, renderBookmarkBrowser } from './browser.js';
 
 const appState = {
   view: 'profiles',          // 'profiles' | 'builder' | 'mockup' | 'browser'
@@ -26,10 +27,15 @@ const appState = {
   dedupe: true,
   events: [],
   activeProfileId: null,     // currently edited profile in builder & mockup
+  activeVersion: null,       // server version the working tree is based on
   workingTree: null,         // editable working copy of activeProfile
   dirty: false,
   history: [],
   historyIndex: -1,
+  savedIndex: -1,            // history index matching the saved state (-1 = unreachable)
+  historyShifts: 0,          // entries dropped from the front by the history cap
+  saving: false,
+  healthOk: false,
 };
 
 /* ------------------------------------------------------------------ */
@@ -105,9 +111,30 @@ function setupDialogFallbacks() {
   });
 }
 
+function openDialog(el) {
+  const dialog = typeof el === 'string' ? document.getElementById(el) : el;
+  if (!dialog || dialog.open) return false;
+  try {
+    openDialog(dialog);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Confirm/choice dialogs are serialized so concurrent callers cannot
+// re-open an already-open <dialog> (InvalidStateError) or steal its result.
+let dialogQueue = Promise.resolve();
+function enqueueDialog(fn) {
+  const run = dialogQueue.then(fn, fn);
+  dialogQueue = run.then(() => {}, () => {});
+  return run;
+}
+
 function confirmAction({ title = 'Confirm Action', message, confirmLabel = 'Confirm' }) {
-  return new Promise((resolve) => {
+  return enqueueDialog(() => new Promise((resolve) => {
     const dialog = document.getElementById('dialog-confirm');
+    if (!dialog) { resolve(false); return; }
     document.getElementById('dialog-confirm-title').textContent = title;
     document.getElementById('dialog-confirm-message').textContent = message;
     document.getElementById('dialog-confirm-btn').textContent = confirmLabel;
@@ -119,7 +146,54 @@ function confirmAction({ title = 'Confirm Action', message, confirmLabel = 'Conf
       resolve(result);
     };
     dialog.addEventListener('close', onClose);
-    dialog.showModal();
+    if (!openDialog(dialog)) {
+      dialog.removeEventListener('close', onClose);
+      resolve(false);
+    }
+  }));
+}
+
+// choices: [{ value, label, className }] — resolves the chosen value or 'cancel'.
+function choiceAction({ title, message, choices }) {
+  return enqueueDialog(() => new Promise((resolve) => {
+    const dialog = document.getElementById('dialog-choice');
+    if (!dialog) { resolve('cancel'); return; }
+    document.getElementById('dialog-choice-title').textContent = title;
+    document.getElementById('dialog-choice-message').textContent = message;
+    const footer = document.getElementById('dialog-choice-footer');
+    footer.innerHTML = '';
+    for (const choice of choices) {
+      const btn = document.createElement('button');
+      btn.value = choice.value;
+      btn.className = choice.className || 'btn btn-subtle';
+      btn.textContent = choice.label;
+      footer.appendChild(btn);
+    }
+    const onClose = () => {
+      const result = dialog.returnValue || 'cancel';
+      dialog.returnValue = '';
+      dialog.removeEventListener('close', onClose);
+      resolve(result);
+    };
+    dialog.addEventListener('close', onClose);
+    if (!openDialog(dialog)) {
+      dialog.removeEventListener('close', onClose);
+      resolve('cancel');
+    }
+  }));
+}
+
+function activeProfileName() {
+  return appState.profiles.find((p) => p.id === appState.activeProfileId)?.name || 'this profile';
+}
+
+// Confirm before any action that would discard unsaved working-tree edits.
+async function guardDirty(actionLabel) {
+  if (!appState.dirty) return true;
+  return confirmAction({
+    title: 'Unsaved Changes',
+    message: `You have unsaved changes to "${activeProfileName()}". ${actionLabel} will discard them. Continue?`,
+    confirmLabel: 'Discard Changes',
   });
 }
 
@@ -161,7 +235,11 @@ function setupThemeToggle() {
 /* Data Loading & History Stack                                       */
 /* ------------------------------------------------------------------ */
 
-async function loadAllData(keepWorkingTree = false) {
+// Reloads server state. The working tree + undo history are preserved when
+// the active profile is unchanged and has unsaved edits (callers that changed
+// the active profile on the server pass resetWorking after guardDirty()).
+async function loadAllData({ resetWorking = false } = {}) {
+  const prevActiveId = appState.activeProfileId;
   const [health, profRes, evtRes, bmRes] = await Promise.all([
     api.health(),
     api.listProfiles(),
@@ -169,6 +247,7 @@ async function loadAllData(keepWorkingTree = false) {
     api.listBookmarks({ dedupe: appState.dedupe }),
   ]);
 
+  appState.healthOk = true;
   appState.categories = health.categories || [];
   appState.profiles = profRes.profiles || [];
   appState.events = evtRes.events || [];
@@ -182,74 +261,193 @@ async function loadAllData(keepWorkingTree = false) {
     if (fp?.id) appState.profileTrees.set(fp.id, fp.tree);
   }
 
+  // Selections may reference deleted/changed bookmarks after any reload.
+  clearBuilderChecked();
+  clearBrowserSelected();
+
   // Pick default active profile (first custom profile, else first browser profile)
   if (!appState.activeProfileId || !appState.profiles.some((p) => p.id === appState.activeProfileId)) {
     const custom = appState.profiles.find((p) => p.type === 'custom');
     appState.activeProfileId = (custom || appState.profiles[0])?.id || null;
-    keepWorkingTree = false;
+    resetWorking = true;
   }
 
-  if (!keepWorkingTree && appState.activeProfileId) {
+  // Preserve even when clean so undo history (and the saved baseline)
+  // survives reloads; a stale base version surfaces as a save conflict.
+  const preserve = !resetWorking
+    && appState.activeProfileId === prevActiveId
+    && appState.workingTree;
+  if (!preserve && appState.activeProfileId) {
     resetWorkingTree(appState.activeProfileId);
+  } else if (!appState.activeProfileId) {
+    appState.workingTree = null;
+    appState.dirty = false;
+    appState.history = [];
+    appState.historyIndex = -1;
+    appState.savedIndex = -1;
+    appState.activeVersion = null;
   }
+  // When preserving, activeVersion stays at the version the edits are based
+  // on, so a concurrent server change surfaces as a save conflict.
 }
 
 function resetWorkingTree(profileId) {
   const tree = appState.profileTrees.get(profileId);
   appState.activeProfileId = profileId;
-  appState.workingTree = cloneTree(tree || { bar: [], other: [], mobile: [] });
-  appState.dirty = false;
+  appState.activeVersion = appState.profiles.find((p) => p.id === profileId)?.version ?? null;
+  appState.workingTree = cloneTree(tree || {});
   appState.history = [cloneTree(appState.workingTree)];
   appState.historyIndex = 0;
+  appState.savedIndex = 0;
+  appState.dirty = false;
   resetBuilderDestination();
 }
 
+// Switch the edited profile, guarding unsaved edits. Returns false if cancelled.
+async function switchActiveProfile(profileId) {
+  if (profileId === appState.activeProfileId) return true;
+  if (!(await guardDirty('Switching profiles'))) return false;
+  resetWorkingTree(profileId);
+  renderCurrentView();
+  return true;
+}
+
 function mutateWorkingTree(mutator, toastMsg = null) {
-  if (!appState.workingTree) return;
+  if (!appState.workingTree) return false;
   const draft = cloneTree(appState.workingTree);
   const changed = mutator(draft);
-  if (changed === false) return;
+  if (changed === false) {
+    if (toastMsg) showToast(toastMsg, 'info', 3200);
+    return false;
+  }
 
   appState.workingTree = draft;
-  appState.dirty = true;
   appState.history = appState.history.slice(0, appState.historyIndex + 1);
+  if (appState.savedIndex > appState.historyIndex) appState.savedIndex = -1; // redo branch truncated
   appState.history.push(cloneTree(draft));
-  if (appState.history.length > 40) appState.history.shift();
+  if (appState.history.length > 40) {
+    appState.history.shift();
+    appState.historyShifts++;
+    if (appState.savedIndex > 0) appState.savedIndex--;
+    else if (appState.savedIndex === 0) appState.savedIndex = -1;
+  }
   appState.historyIndex = appState.history.length - 1;
+  appState.dirty = appState.historyIndex !== appState.savedIndex;
 
   renderCurrentView();
   if (toastMsg) showToast(toastMsg, 'info', 2200);
+  return true;
 }
 
 function undoWorkingTree() {
   if (appState.historyIndex <= 0) return;
   appState.historyIndex--;
   appState.workingTree = cloneTree(appState.history[appState.historyIndex]);
-  appState.dirty = true;
+  appState.dirty = appState.historyIndex !== appState.savedIndex;
   renderCurrentView();
-  showToast('Undid last change', 'info', 1800);
+  showToast(appState.dirty ? 'Undid last change' : 'Undid — back to saved state', 'info', 1800);
 }
 
 function redoWorkingTree() {
   if (appState.historyIndex >= appState.history.length - 1) return;
   appState.historyIndex++;
   appState.workingTree = cloneTree(appState.history[appState.historyIndex]);
-  appState.dirty = true;
+  appState.dirty = appState.historyIndex !== appState.savedIndex;
   renderCurrentView();
-  showToast('Redid change', 'info', 1800);
+  showToast(appState.dirty ? 'Redid change' : 'Redid — back to saved state', 'info', 1800);
 }
 
-async function saveWorkingTree() {
-  if (!appState.activeProfileId || !appState.workingTree) return;
+// Returns true when the working tree is fully saved (not dirty afterwards).
+async function saveWorkingTree(forceVersion = undefined) {
+  if (appState.saving) return false;
+  if (!appState.activeProfileId || !appState.workingTree) return false;
+  const profileId = appState.activeProfileId;
+  const treeAtSave = cloneTree(appState.workingTree); // edits during save stay dirty
+  const indexAtSave = appState.historyIndex;
+  const shiftsAtSave = appState.historyShifts;
+  const expectedVersion = forceVersion !== undefined ? forceVersion : appState.activeVersion;
+  appState.saving = true;
+  renderCurrentView();
   try {
-    const res = await api.saveTree(appState.activeProfileId, appState.workingTree, 'Saved from Builder');
-    appState.profileTrees.set(appState.activeProfileId, cloneTree(res.profile.tree));
-    appState.dirty = false;
-    await loadAllData(true);
+    const res = await api.saveTree(profileId, treeAtSave, {
+      snapshotLabel: 'Saved from Builder',
+      expectedVersion,
+    });
+    const savedProfile = res.profile || res;
+    if (savedProfile?.tree) appState.profileTrees.set(profileId, cloneTree(savedProfile.tree));
+    if (appState.activeProfileId === profileId) {
+      appState.activeVersion = savedProfile?.version ?? res.version ?? appState.activeVersion;
+      appState.savedIndex = indexAtSave - (appState.historyShifts - shiftsAtSave);
+      if (appState.savedIndex < 0) appState.savedIndex = -1;
+      appState.dirty = appState.historyIndex !== appState.savedIndex;
+    }
+    await loadAllData();
     renderCurrentView();
-    showToast(`Saved "${res.profile.name}" (v${res.profile.version}). Ready to sync to browser!`, 'success');
+    showToast(
+      appState.dirty
+        ? `Saved "${savedProfile?.name || 'profile'}" — newer edits are still unsaved.`
+        : `Saved "${savedProfile?.name || 'profile'}" (v${savedProfile?.version ?? '?'}). Ready to sync to browser!`,
+      'success',
+    );
+    return !appState.dirty;
   } catch (err) {
+    if (err.code === 'VERSION_CONFLICT' || err.status === 409) {
+      const currentVersion = err.currentVersion ?? err.data?.currentVersion;
+      const choice = await choiceAction({
+        title: 'Save Conflict',
+        message: `"${activeProfileName()}" changed on the server (now v${currentVersion ?? '?'}; your edits are based on v${expectedVersion ?? '?'}). Reload the server version and discard your edits, or overwrite the server with your edits?`,
+        choices: [
+          { value: 'cancel', label: 'Cancel' },
+          { value: 'reload', label: 'Reload Server Version', className: 'btn' },
+          { value: 'overwrite', label: 'Overwrite Server', className: 'btn btn-danger' },
+        ],
+      });
+      if (choice === 'reload') {
+        await loadAllData({ resetWorking: true });
+        renderCurrentView();
+        showToast('Reloaded the server version; local edits discarded.', 'info');
+        return false;
+      }
+      if (choice === 'overwrite' && typeof currentVersion === 'number') {
+        appState.saving = false;
+        return saveWorkingTree(currentVersion);
+      }
+      return false;
+    }
     showToast(`Failed to save: ${err.message}`, 'error');
+    return false;
+  } finally {
+    if (appState.saving) {
+      appState.saving = false;
+      renderCurrentView();
+    }
+  }
+}
+
+// Gate for Export/Snapshot, which act on the saved server tree: when the
+// active profile has unsaved edits, offer Save first / use saved / Cancel.
+async function gateSavedState(profileId, actionLabel) {
+  if (profileId !== appState.activeProfileId || !appState.dirty) return true;
+  const choice = await choiceAction({
+    title: 'Unsaved Changes',
+    message: `You have unsaved changes to "${activeProfileName()}". ${actionLabel} uses the saved version on the server, not what's on screen.`,
+    choices: [
+      { value: 'cancel', label: 'Cancel' },
+      { value: 'saved', label: `${actionLabel} Saved Version`, className: 'btn' },
+      { value: 'save', label: 'Save First', className: 'btn btn-primary' },
+    ],
+  });
+  if (choice === 'save') return saveWorkingTree();
+  return choice === 'saved';
+}
+
+async function downloadExportGated(profileId, format) {
+  if (!(await gateSavedState(profileId, 'Export'))) return;
+  try {
+    await api.downloadExport(profileId, format);
+    showToast('Export downloaded.', 'success', 2200);
+  } catch (err) {
+    showToast(`Export failed: ${err.message}`, 'error');
   }
 }
 
@@ -291,12 +489,8 @@ function renderCurrentView() {
       canUndo: appState.historyIndex > 0,
       canRedo: appState.historyIndex < appState.history.length - 1,
       sourceTrees: appState.profileTrees,
-      onSwitchTarget: (id) => {
-        resetWorkingTree(id);
-        renderCurrentView();
-      },
+      onSwitchTarget: (id) => switchActiveProfile(id),
       onNewCustomProfile: () => openProfileDialog(null, 'custom'),
-      onChangeSourceProfile: () => {},
       onMutateTarget: mutateWorkingTree,
       onAddFolder: (root, parentId) => openItemDialog({ mode: 'add-folder', root, parentId }),
       onAddBookmark: (root, parentId) => openItemDialog({ mode: 'add-bookmark', root, parentId }),
@@ -315,6 +509,7 @@ function renderCurrentView() {
       onExport: (id) => openExportMenu(id),
       onOpenSnapshots: (id) => openSnapshotsDialog(id),
       onOpenSyncBind: (prof) => openPushCustomToBrowserDialog(prof),
+      saving: appState.saving,
     });
   } else if (appState.view === 'mockup') {
     const container = document.getElementById('view-mockup');
@@ -334,20 +529,17 @@ function renderCurrentView() {
     `;
     container.querySelector('#btn-mockup-to-builder')?.addEventListener('click', () => switchView('builder'));
     container.querySelector('#btn-mockup-export-html')?.addEventListener('click', () => {
-      if (appState.activeProfileId) window.location.href = api.exportUrl(appState.activeProfileId, 'netscape');
+      if (appState.activeProfileId) downloadExportGated(appState.activeProfileId, 'netscape');
     });
     container.querySelector('#btn-mockup-export-chr')?.addEventListener('click', () => {
-      if (appState.activeProfileId) window.location.href = api.exportUrl(appState.activeProfileId, 'chromium');
+      if (appState.activeProfileId) downloadExportGated(appState.activeProfileId, 'chromium');
     });
 
     renderBrowserMockup(container.querySelector('#mockup-stage'), {
       profile: getActiveProfile(),
       tree: appState.workingTree,
       profiles: appState.profiles,
-      onSelectProfile: (id) => {
-        resetWorkingTree(id);
-        renderCurrentView();
-      },
+      onSelectProfile: (id) => switchActiveProfile(id),
       onMutate: mutateWorkingTree,
       onAddFolder: (root, parentId) => openItemDialog({ mode: 'add-folder', root, parentId }),
       onAddBookmark: (root, parentId) => openItemDialog({ mode: 'add-bookmark', root, parentId }),
@@ -359,6 +551,7 @@ function renderCurrentView() {
       canUndo: appState.historyIndex > 0,
       canRedo: appState.historyIndex < appState.history.length - 1,
       dirty: appState.dirty,
+      saving: appState.saving,
     });
   } else if (appState.view === 'browser') {
     renderBookmarkBrowser(document.getElementById('view-browser'), {
@@ -369,35 +562,56 @@ function renderCurrentView() {
       announce,
       onToggleDedupe: async (val) => {
         appState.dedupe = val;
-        const bmRes = await api.listBookmarks({ dedupe: appState.dedupe });
-        appState.bookmarks = bmRes.bookmarks || [];
+        try {
+          const bmRes = await api.listBookmarks({ dedupe: appState.dedupe });
+          appState.bookmarks = bmRes.bookmarks || [];
+        } catch (err) {
+          showToast(`Failed to reload bookmarks: ${err.message}`, 'error');
+        }
         renderCurrentView();
       },
       onEditBookmark: (bm) => openItemDialog({ mode: 'edit-global-bookmark', bookmark: bm }),
       onDeleteBookmark: async (bm) => {
+        const sourceCount = bm.sources?.length || 1;
+        const dedupeNote = sourceCount > 1
+          ? ` This deletes only the copy in "${bm.profileName}"; the other ${sourceCount - 1} cop${sourceCount - 1 === 1 ? 'y' : 'ies'} in other profiles will remain.`
+          : '';
+        const dirtyNote = bm.profileId === appState.activeProfileId && appState.dirty
+          ? ` Your unsaved changes to "${activeProfileName()}" will also be discarded.`
+          : '';
         const ok = await confirmAction({
           title: 'Remove Bookmark',
-          message: `Delete "${bm.title}" from "${bm.profileName}"?`,
+          message: `Delete "${bm.title}" from "${bm.profileName}"?${dedupeNote}${dirtyNote}`,
           confirmLabel: 'Delete',
         });
         if (!ok) return;
         try {
           await api.deleteBookmark(bm.profileId, bm.id);
-          await loadAllData(false);
+          await loadAllData({ resetWorking: bm.profileId === appState.activeProfileId });
           renderCurrentView();
-          showToast(`Removed "${bm.title}" from ${bm.profileName}.`, 'success');
+          showToast(`Removed "${bm.title}" from ${bm.profileName} only.`, 'success');
         } catch (err) {
           showToast(`Failed: ${err.message}`, 'error');
         }
       },
       onBulkAddToProfile: async (targetId, root, folderId, items) => {
+        if (targetId === appState.activeProfileId && !(await guardDirty('Adding bookmarks to it from here'))) {
+          return false;
+        }
         try {
           const res = await api.bulkAdd(targetId, { root, folderId, items });
-          await loadAllData(false);
+          const added = typeof res.added === 'number' ? res.added : items.length;
+          const skipped = Math.max(0, items.length - added);
+          await loadAllData({ resetWorking: targetId === appState.activeProfileId });
           renderCurrentView();
-          showToast(`Added ${res.added} new bookmark${res.added === 1 ? '' : 's'} to "${res.profile.name}".`, 'success');
+          showToast(
+            `Added ${added} new bookmark${added === 1 ? '' : 's'} to "${res.profile.name}"${skipped ? ` (${skipped} duplicate${skipped === 1 ? '' : 's'} skipped)` : ''}.`,
+            'success',
+          );
+          return true;
         } catch (err) {
           showToast(`Failed: ${err.message}`, 'error');
+          return false;
         }
       },
     });
@@ -411,7 +625,13 @@ function renderCurrentView() {
 function renderProfilesView(container) {
   const browsers = appState.profiles.filter((p) => p.type === 'browser');
   const customs = appState.profiles.filter((p) => p.type === 'custom');
-  const totalUnique = appState.bookmarks.length;
+  // Unique URLs across every profile tree (all roots), independent of the
+  // All Bookmarks dedupe toggle / displayed list.
+  const uniqueUrls = new Set();
+  for (const tree of appState.profileTrees.values()) {
+    for (const url of collectUrls(tree)) uniqueUrls.add(url);
+  }
+  const totalUnique = uniqueUrls.size;
   const boundCustomCount = browsers.filter((b) => b.syncTargetProfileId).length;
 
   const renderCard = (p) => {
@@ -434,8 +654,8 @@ function renderProfilesView(container) {
             </div>
           </div>
           <div style="display:flex;gap:2px;">
-            <button type="button" class="btn btn-icon sm btn-ghost" data-p-edit="${escapeHtml(p.id)}" title="Edit profile settings">${ICONS.edit}</button>
-            <button type="button" class="btn btn-icon sm btn-ghost" data-p-delete="${escapeHtml(p.id)}" title="Delete profile">${ICONS.trash}</button>
+            <button type="button" class="btn btn-icon sm btn-ghost" data-p-edit="${escapeHtml(p.id)}" title="Edit profile settings" aria-label="Edit profile ${escapeHtml(p.name)}">${ICONS.edit}</button>
+            <button type="button" class="btn btn-icon sm btn-ghost" data-p-delete="${escapeHtml(p.id)}" title="Delete profile" aria-label="Delete profile ${escapeHtml(p.name)}">${ICONS.trash}</button>
           </div>
         </div>
 
@@ -514,9 +734,11 @@ function renderProfilesView(container) {
         <div class="stat-note">Across ${appState.categories.length} auto-tagged topics</div>
       </div>
       <div class="stat-tile">
-        <div class="stat-label">Sync Readiness</div>
-        <div class="stat-value" style="color:var(--ok);">Ready</div>
-        <div class="stat-note">Extension API &amp; native file CLI online</div>
+        <div class="stat-label">Server Connection</div>
+        <div class="stat-value" style="color:${appState.healthOk ? 'var(--ok)' : 'var(--danger)'};">${appState.healthOk ? 'Connected' : 'Unreachable'}</div>
+        <div class="stat-note">${appState.healthOk
+          ? `API reachable · access token ${hasToken() ? 'stored in this browser' : 'not stored'}`
+          : 'Could not reach the MarkBridge API'}</div>
       </div>
     </div>
 
@@ -561,21 +783,23 @@ function renderProfilesView(container) {
   container.querySelector('#btn-new-browser-profile')?.addEventListener('click', () => openProfileDialog(null, 'browser'));
   container.querySelector('#btn-new-custom-profile')?.addEventListener('click', () => openProfileDialog(null, 'custom'));
   container.querySelector('#btn-refresh-events')?.addEventListener('click', async () => {
-    await loadAllData(true);
-    renderCurrentView();
-    showToast('Refreshed sync status', 'info', 1800);
+    try {
+      await loadAllData();
+      renderCurrentView();
+      showToast('Refreshed sync status', 'info', 1800);
+    } catch (err) {
+      showToast(`Refresh failed: ${err.message}`, 'error');
+    }
   });
 
   container.querySelectorAll('[data-p-open-builder]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      resetWorkingTree(btn.dataset.pOpenBuilder);
-      switchView('builder');
+    btn.addEventListener('click', async () => {
+      if (await switchActiveProfile(btn.dataset.pOpenBuilder)) switchView('builder');
     });
   });
   container.querySelectorAll('[data-p-open-mockup]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      resetWorkingTree(btn.dataset.pOpenMockup);
-      switchView('mockup');
+    btn.addEventListener('click', async () => {
+      if (await switchActiveProfile(btn.dataset.pOpenMockup)) switchView('mockup');
     });
   });
   container.querySelectorAll('[data-p-snaps]').forEach((btn) => {
@@ -600,15 +824,29 @@ function renderProfilesView(container) {
     btn.addEventListener('click', async () => {
       const p = appState.profiles.find((x) => x.id === btn.dataset.pDelete);
       if (!p) return;
+      const dirtyNote = p.id === appState.activeProfileId && appState.dirty
+        ? ' Your unsaved changes to it will also be discarded.'
+        : '';
       const ok = await confirmAction({
         title: 'Delete Profile',
-        message: `Delete "${p.name}" and all of its saved snapshots? This cannot be undone.`,
+        message: `Delete "${p.name}" and all of its saved snapshots? This cannot be undone.${dirtyNote}`,
         confirmLabel: 'Delete Profile',
       });
       if (!ok) return;
       try {
-        await api.deleteProfile(p.id);
-        await loadAllData(false);
+        try {
+          await api.deleteProfile(p.id);
+        } catch (err) {
+          if (err.code !== 'HAS_ORIGINAL' && err.status !== 409) throw err;
+          const forceOk = await confirmAction({
+            title: 'Original Backup Will Be Deleted',
+            message: `"${p.name}" has an original backup snapshot. Deleting this profile will permanently delete that original backup too, so the pre-sync bookmarks cannot be restored from MarkBridge. Delete anyway?`,
+            confirmLabel: 'Delete Including Original',
+          });
+          if (!forceOk) return;
+          await api.deleteProfile(p.id, true);
+        }
+        await loadAllData({ resetWorking: p.id === appState.activeProfileId });
         renderCurrentView();
         showToast(`Deleted "${p.name}".`, 'success');
       } catch (err) {
@@ -638,7 +876,7 @@ function openProfileDialog(profile = null, defaultType = 'custom') {
   title.textContent = profile ? `Edit "${profile.name}"` : (defaultType === 'browser' ? 'Add Browser Profile' : 'Create Custom Profile');
   submitBtn.textContent = profile ? 'Save Changes' : 'Create Profile';
   document.getElementById('profile-source-path-wrap').style.display = (profile?.type || defaultType) === 'browser' ? 'flex' : 'none';
-  dialog.showModal();
+  openDialog(dialog);
 }
 
 async function openSnapshotsDialog(profileId) {
@@ -648,7 +886,7 @@ async function openSnapshotsDialog(profileId) {
   const body = document.getElementById('snapshots-body');
   document.getElementById('dialog-snapshots-title').textContent = `Snapshots & Restore — ${p.name}`;
   body.innerHTML = `<p class="text-muted">Loading snapshots…</p>`;
-  dialog.showModal();
+  openDialog(dialog);
 
   try {
     const { snapshots } = await api.listSnapshots(profileId);
@@ -673,9 +911,18 @@ async function openSnapshotsDialog(profileId) {
       </div>
     `;
 
-    body.querySelector('#btn-create-snap-now')?.addEventListener('click', async () => {
-      await api.createSnapshot(profileId, `Manual Backup (${new Date().toLocaleTimeString()})`);
-      openSnapshotsDialog(profileId);
+    body.querySelector('#btn-create-snap-now')?.addEventListener('click', async (e) => {
+      e.currentTarget.disabled = true;
+      try {
+        if (!(await gateSavedState(profileId, 'Snapshot'))) return;
+        await api.createSnapshot(profileId, `Manual Backup (${new Date().toLocaleTimeString()})`);
+        showToast('Snapshot saved.', 'success', 2200);
+        await openSnapshotsDialog(profileId);
+      } catch (err) {
+        showToast(`Snapshot failed: ${err.message}`, 'error');
+      } finally {
+        if (e.currentTarget.isConnected) e.currentTarget.disabled = false;
+      }
     });
 
     body.querySelectorAll('[data-restore-snap]').forEach((btn) => {
@@ -683,16 +930,23 @@ async function openSnapshotsDialog(profileId) {
         const snapId = btn.dataset.restoreSnap;
         const snap = snapshots.find((s) => s.id === snapId);
         dialog.close();
+        const dirtyNote = profileId === appState.activeProfileId && appState.dirty
+          ? ' Your unsaved changes will be discarded.'
+          : '';
         const ok = await confirmAction({
           title: 'Restore Snapshot',
-          message: `Restore "${p.name}" to "${snap?.label}" (${snap?.bookmarkCount} bookmarks)? A safety snapshot of the current state will be saved automatically.`,
+          message: `Restore "${p.name}" to "${snap?.label}" (${snap?.bookmarkCount} bookmarks)? A safety snapshot of the current saved state will be saved automatically.${dirtyNote}`,
           confirmLabel: 'Restore Bookmarks',
         });
         if (!ok) return;
-        await api.restoreSnapshot(profileId, snapId);
-        await loadAllData(false);
-        renderCurrentView();
-        showToast(`Restored "${p.name}" to "${snap?.label}". Pull in your browser to apply!`, 'success');
+        try {
+          await api.restoreSnapshot(profileId, snapId);
+          await loadAllData({ resetWorking: profileId === appState.activeProfileId });
+          renderCurrentView();
+          showToast(`Restored "${p.name}" to "${snap?.label}". Pull in your browser to apply!`, 'success');
+        } catch (err) {
+          showToast(`Restore failed: ${err.message}`, 'error');
+        }
       });
     });
   } catch (err) {
@@ -707,48 +961,49 @@ function openImportDialog(profileId) {
   document.getElementById('import-profile-id').value = profileId;
   document.getElementById('import-file-input').value = '';
   document.getElementById('import-format-select').value = 'auto';
-  document.getElementById('dialog-import').showModal();
+  openDialog('dialog-import');
 }
 
-function openExportMenu(profileId) {
+async function openExportMenu(profileId) {
   const p = appState.profiles.find((x) => x.id === profileId);
   if (!p) return;
+  if (!(await gateSavedState(profileId, 'Export'))) return;
   const dialog = document.getElementById('dialog-snapshots');
   document.getElementById('dialog-snapshots-title').textContent = `Export Native Bookmark File — ${p.name}`;
-  document.getElementById('snapshots-body').innerHTML = `
+  const body = document.getElementById('snapshots-body');
+  const formats = [
+    ['chromium', 'Chromium <code>Bookmarks</code> JSON', 'Direct drop-in replacement for Chrome, Edge, Brave, Arc, and Vivaldi (with valid MD5 checksum).', true],
+    ['netscape', 'Netscape Bookmark HTML', 'Universal format supported by Safari, Firefox, Chrome, Edge, and every major browser.', false],
+    ['firefox', 'Firefox JSON Backup', 'Restore directly via Firefox Bookmark Manager → Import and Backup → Restore → Choose File.', false],
+    ['json', 'MarkBridge Portable JSON', 'Preserves custom categories, tags, and metadata for re-importing into any MarkBridge instance.', false],
+  ];
+  body.innerHTML = `
     <p class="modal-lead">Download a ready-to-replace bookmark file for your browser, or use the <code>cli/sync-file.mjs</code> helper to atomically back up and swap the file on disk.</p>
     <div style="display:grid;gap:10px;">
-      <a class="snapshot-row" href="${api.exportUrl(profileId, 'chromium')}" download>
+      ${formats.map(([format, title, desc, primary]) => `
+      <div class="snapshot-row">
         <div class="snapshot-info">
-          <strong>Chromium <code>Bookmarks</code> JSON</strong>
-          <span>Direct drop-in replacement for Chrome, Edge, Brave, Arc, and Vivaldi (with valid MD5 checksum).</span>
+          <strong>${title}</strong>
+          <span>${desc}</span>
         </div>
-        <span class="btn btn-sm btn-primary">${ICONS.download}<span>Download</span></span>
-      </a>
-      <a class="snapshot-row" href="${api.exportUrl(profileId, 'netscape')}" download>
-        <div class="snapshot-info">
-          <strong>Netscape Bookmark HTML</strong>
-          <span>Universal format supported by Safari, Firefox, Chrome, Edge, and every major browser.</span>
-        </div>
-        <span class="btn btn-sm">${ICONS.download}<span>Download</span></span>
-      </a>
-      <a class="snapshot-row" href="${api.exportUrl(profileId, 'firefox')}" download>
-        <div class="snapshot-info">
-          <strong>Firefox JSON Backup</strong>
-          <span>Restore directly via Firefox Bookmark Manager → Import and Backup → Restore → Choose File.</span>
-        </div>
-        <span class="btn btn-sm">${ICONS.download}<span>Download</span></span>
-      </a>
-      <a class="snapshot-row" href="${api.exportUrl(profileId, 'json')}" download>
-        <div class="snapshot-info">
-          <strong>MarkBridge Portable JSON</strong>
-          <span>Preserves custom categories, tags, and metadata for re-importing into any MarkBridge instance.</span>
-        </div>
-        <span class="btn btn-sm">${ICONS.download}<span>Download</span></span>
-      </a>
+        <button type="button" class="btn btn-sm ${primary ? 'btn-primary' : ''}" data-export-format="${format}">${ICONS.download}<span>Download</span></button>
+      </div>`).join('')}
     </div>
   `;
-  dialog.showModal();
+  body.querySelectorAll('[data-export-format]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        await api.downloadExport(profileId, btn.dataset.exportFormat);
+        showToast('Export downloaded.', 'success', 2200);
+      } catch (err) {
+        showToast(`Export failed: ${err.message}`, 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+  openDialog(dialog);
 }
 
 function openBindDialog(browserProfileId) {
@@ -773,7 +1028,7 @@ function openBindDialog(browserProfileId) {
       </select>
     </div>
   `;
-  dialog.showModal();
+  openDialog(dialog);
 }
 
 function openPushCustomToBrowserDialog(customProfile) {
@@ -808,13 +1063,20 @@ function openPushCustomToBrowserDialog(customProfile) {
     btn.addEventListener('click', async () => {
       const bid = btn.dataset.toggleBind;
       const isBound = btn.dataset.bound === '1';
-      await api.updateProfile(bid, { syncTargetProfileId: isBound ? null : customProfile.id });
-      await loadAllData(true);
-      renderCurrentView();
-      openPushCustomToBrowserDialog(customProfile);
+      btn.disabled = true;
+      try {
+        await api.updateProfile(bid, { syncTargetProfileId: isBound ? null : customProfile.id });
+        await loadAllData();
+        renderCurrentView();
+        const fresh = appState.profiles.find((x) => x.id === customProfile.id) || customProfile;
+        openPushCustomToBrowserDialog(fresh);
+      } catch (err) {
+        showToast(`Failed to update sync binding: ${err.message}`, 'error');
+        if (btn.isConnected) btn.disabled = false;
+      }
     });
   });
-  dialog.showModal();
+  openDialog(dialog);
 }
 
 function openItemDialog({ mode, root = 'bar', parentId = null, node = null, bookmark = null }) {
@@ -824,7 +1086,22 @@ function openItemDialog({ mode, root = 'bar', parentId = null, node = null, book
   const metaWrap = document.getElementById('item-meta-wrap');
   const catSelect = document.getElementById('item-category-select');
 
-  catSelect.innerHTML = appState.categories.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+  const srcCategory = (bookmark || node)?.category;
+  const categoryOptions = [...appState.categories];
+  if (srcCategory && !categoryOptions.includes(srcCategory)) categoryOptions.push(srcCategory);
+  catSelect.innerHTML = categoryOptions.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+
+  const noteEl = document.getElementById('item-note');
+  if (noteEl) {
+    const sourceCount = bookmark?.sources?.length || 1;
+    if (mode === 'edit-global-bookmark' && sourceCount > 1) {
+      noteEl.textContent = `This edits only the copy in "${bookmark.profileName}". The other ${sourceCount - 1} cop${sourceCount - 1 === 1 ? 'y' : 'ies'} in other profiles will remain unchanged.`;
+      noteEl.hidden = false;
+    } else {
+      noteEl.textContent = '';
+      noteEl.hidden = true;
+    }
+  }
 
   document.getElementById('item-mode').value = mode;
   document.getElementById('item-target-root').value = root || 'bar';
@@ -847,18 +1124,18 @@ function openItemDialog({ mode, root = 'bar', parentId = null, node = null, book
     titleEl.textContent = 'Add Bookmark';
     document.getElementById('item-title-input').value = '';
     document.getElementById('item-url-input').value = '';
-    catSelect.value = 'General';
+    catSelect.value = categoryOptions.includes('General') ? 'General' : categoryOptions[0] || '';
     document.getElementById('item-tags-input').value = '';
   } else {
     const src = bookmark || node;
     titleEl.textContent = 'Edit Bookmark';
     document.getElementById('item-title-input').value = src?.title || '';
     document.getElementById('item-url-input').value = src?.url || '';
-    catSelect.value = src?.category || 'General';
+    catSelect.value = src?.category || (categoryOptions.includes('General') ? 'General' : categoryOptions[0] || '');
     document.getElementById('item-tags-input').value = (src?.tags || []).join(', ');
   }
 
-  dialog.showModal();
+  openDialog(dialog);
 }
 
 function openSyncGuideDialog() {
@@ -870,6 +1147,7 @@ function openSyncGuideDialog() {
     <div class="guide-card">
       <h3>Option 1: Load the MarkBridge Browser Add-on (Chrome, Edge, Brave, Firefox)</h3>
       <p>Directly reads and replaces your browser's <strong>real native bookmarks bar</strong> via the <code>bookmarks</code> API — no separate bookmark popup needed.</p>
+      <p>The server requires an access token: open the pairing link printed by the server (it stores the token in this browser), or paste the token when prompted. The extension and CLI need the same token.</p>
       <ol>
         <li>Open <code>chrome://extensions</code> (or <code>edge://extensions</code> / <code>brave://extensions</code>) and enable <strong>Developer mode</strong>.</li>
         <li>Click <strong>Load unpacked</strong> and select the <code>markbridge/extension</code> folder.</li>
@@ -894,7 +1172,7 @@ node cli/sync-file.mjs pull --server ${escapeHtml(origin)} --profile ${escapeHtm
       <p>While Chrome, Edge, or Brave is open, it keeps bookmarks in memory and overwrites the <code>Bookmarks</code> file on exit. Use the <strong>browser add-on</strong> for live syncing while browsing, and the <strong>CLI file replacer</strong> when the browser is closed.</p>
     </div>
   `;
-  dialog.showModal();
+  openDialog(dialog);
 }
 
 /* ------------------------------------------------------------------ */
@@ -917,16 +1195,22 @@ function bindForms() {
       sourcePath: document.getElementById('profile-path-input').value.trim(),
     };
     try {
+      let createdId = null;
       if (id) {
         await api.updateProfile(id, payload);
         showToast(`Updated "${payload.name}".`, 'success');
       } else {
         const res = await api.createProfile(payload);
-        appState.activeProfileId = res.profile.id;
+        createdId = res.profile.id;
         showToast(`Created "${res.profile.name}".`, 'success');
       }
       document.getElementById('dialog-profile').close();
-      await loadAllData(false);
+      await loadAllData();
+      if (createdId && !appState.dirty) {
+        resetWorkingTree(createdId);
+      } else if (createdId) {
+        showToast('Kept your unsaved changes open instead of switching to the new profile.', 'info', 4200);
+      }
       renderCurrentView();
     } catch (err) {
       showToast(`Failed: ${err.message}`, 'error');
@@ -939,15 +1223,34 @@ function bindForms() {
     const fileInput = document.getElementById('import-file-input');
     const file = fileInput.files?.[0];
     if (!file) return;
+    const MAX_IMPORT_BYTES = 25 * 1024 * 1024;
+    if (file.size > MAX_IMPORT_BYTES) {
+      showToast(`Import file is ${(file.size / 1024 / 1024).toFixed(1)} MB — the limit is 25 MB.`, 'error', 5200);
+      return;
+    }
+    if (profileId === appState.activeProfileId && !(await guardDirty('Importing into it'))) return;
+    const payload = {
+      content: null,
+      format: document.getElementById('import-format-select').value,
+      treatAsPush: document.getElementById('import-treat-original').checked,
+    };
     try {
-      const content = await file.text();
-      const res = await api.importFile(profileId, {
-        content,
-        format: document.getElementById('import-format-select').value,
-        treatAsPush: document.getElementById('import-treat-original').checked,
-      });
+      payload.content = await file.text();
+      let res;
+      try {
+        res = await api.importFile(profileId, payload);
+      } catch (err) {
+        if (err.code !== 'EMPTY_TREE' && err.status !== 422) throw err;
+        const forceOk = await confirmAction({
+          title: 'Import Contains No Bookmarks',
+          message: 'This file produced an empty bookmark tree. Importing it would replace the profile with zero bookmarks. Import anyway?',
+          confirmLabel: 'Import Empty Tree',
+        });
+        if (!forceOk) return;
+        res = await api.importFile(profileId, { ...payload, force: true });
+      }
       document.getElementById('dialog-import').close();
-      await loadAllData(false);
+      await loadAllData({ resetWorking: profileId === appState.activeProfileId });
       renderCurrentView();
       showToast(`Imported ${res.profile.bookmarkCount} bookmarks (${res.formatDetected} format).`, 'success');
     } catch (err) {
@@ -962,7 +1265,7 @@ function bindForms() {
     try {
       await api.updateProfile(browserId, { syncTargetProfileId: targetId });
       document.getElementById('dialog-bind').close();
-      await loadAllData(true);
+      await loadAllData();
       renderCurrentView();
       showToast('Updated browser sync binding!', 'success');
     } catch (err) {
@@ -986,10 +1289,11 @@ function bindForms() {
 
     if (mode === 'edit-global-bookmark') {
       const profileId = document.getElementById('item-profile-id').value;
+      if (profileId === appState.activeProfileId && !(await guardDirty('Editing it from All Bookmarks'))) return;
       try {
         await api.updateBookmark(profileId, id, { title, url, category, tags });
         document.getElementById('dialog-item').close();
-        await loadAllData(false);
+        await loadAllData({ resetWorking: profileId === appState.activeProfileId });
         renderCurrentView();
         showToast(`Updated "${title}".`, 'success');
       } catch (err) {
@@ -1041,19 +1345,45 @@ async function init() {
   setupThemeToggle();
   bindForms();
 
+  window.addEventListener('beforeunload', (e) => {
+    if (!appState.dirty) return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
+
+  document.addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (!mod || e.altKey) return;
+    const target = e.target;
+    if (target?.closest?.('input, textarea, select, [contenteditable]')) return;
+    if (document.querySelector('dialog[open]')) return;
+    const key = e.key.toLowerCase();
+    if (key === 'z' && !e.shiftKey) {
+      e.preventDefault();
+      undoWorkingTree();
+    } else if ((key === 'z' && e.shiftKey) || key === 'y') {
+      e.preventDefault();
+      redoWorkingTree();
+    }
+  });
+
   document.querySelectorAll('.nav-tab').forEach((tab) => {
     tab.addEventListener('click', () => switchView(tab.dataset.view));
   });
   document.getElementById('btn-open-sync-guide')?.addEventListener('click', openSyncGuideDialog);
 
   try {
-    await loadAllData(false);
+    await loadAllData();
     renderCurrentView();
   } catch (err) {
+    appState.healthOk = false;
+    const hint = err.status === 401
+      ? 'An access token is required — open the pairing link printed by the server, or reload and paste the token when prompted.'
+      : 'Make sure <code>node server.js</code> is running.';
     document.getElementById('view-profiles').innerHTML = `
       <div class="empty-state">
         <strong>Could not reach MarkBridge backend</strong>
-        ${escapeHtml(err.message)} — make sure <code>node server.js</code> is running.
+        ${escapeHtml(err.message)} — ${hint}
       </div>
     `;
   }

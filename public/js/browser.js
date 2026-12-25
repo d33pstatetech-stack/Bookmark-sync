@@ -1,5 +1,5 @@
 import { ICONS, browserDisplayName, escapeHtml, favHtml, getDomain } from './icons.js';
-import { listFolders } from './tree.js';
+import { ROOTS, ROOT_LABELS, isSafeBookmarkUrl, listFolders } from './tree.js';
 
 const brState = {
   search: '',
@@ -8,10 +8,26 @@ const brState = {
   dedupe: true,
   sort: 'category',       // 'category' | 'title-asc' | 'title-desc' | 'domain' | 'recent' | 'sources'
   groupBy: 'category',    // 'category' | 'domain' | 'none'
-  selected: new Map(),    // key -> bookmark item
+  selected: new Map(),    // JSON.stringify([profileId, id, url]) -> bookmark item
   destProfileId: '',
-  destFolder: 'bar::',
+  destFolder: JSON.stringify(['bar', '']), // JSON.stringify([rootKey, folderId])
 };
+
+// Composite keys are JSON so IDs/URLs containing '::' cannot collide.
+const bmKey = (bm) => JSON.stringify([bm.profileId || 'all', bm.id, bm.url]);
+const destKey = (root, folderId) => JSON.stringify([root, folderId || '']);
+function parseDest(value) {
+  try {
+    const [root, folderId] = JSON.parse(value);
+    return { root: ROOTS.includes(root) ? root : 'bar', folderId: folderId || null };
+  } catch {
+    return { root: 'bar', folderId: null };
+  }
+}
+
+export function clearBrowserSelected() {
+  brState.selected.clear();
+}
 
 function reorderContainerNodes(container, orderedNodes) {
   const move = Object.hasOwn(Element.prototype, 'moveBefore')
@@ -88,7 +104,7 @@ export function renderBookmarkBrowser(container, props) {
   const sorted = sortBookmarks(filtered, brState.sort);
 
   const makeCardHtml = (bm) => {
-    const key = `${bm.profileId || 'all'}::${bm.id}::${bm.url}`;
+    const key = bmKey(bm);
     const isSelected = brState.selected.has(key);
     const domain = getDomain(bm.url);
     const sourcesHtml = (bm.sources || []).slice(0, 3).map((s) => `
@@ -105,18 +121,21 @@ export function renderBookmarkBrowser(container, props) {
           <div class="bm-card-info">
             <div class="bm-card-title">
               ${favHtml(bm.url, bm.title, true)}
-              <a href="${escapeHtml(bm.url)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(bm.title)}">${escapeHtml(bm.title)}</a>
+              ${isSafeBookmarkUrl(bm.url)
+                ? `<a href="${escapeHtml(bm.url)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(bm.title)}">${escapeHtml(bm.title)}</a>`
+                : `<span class="bm-inert-url" title="Blocked unsafe URL scheme: ${escapeHtml(bm.url)}">${escapeHtml(bm.title)}</span>`}
             </div>
             <div class="bm-card-url">${escapeHtml(domain)}${bm.folderPath ? ` · ${escapeHtml(bm.folderPath)}` : ''}</div>
           </div>
           <div style="display:flex;gap:2px;">
-            <button type="button" class="btn btn-icon sm btn-ghost" data-br-edit="${escapeHtml(bm.id)}" data-br-profile="${escapeHtml(bm.profileId)}" title="Edit category, title, or tags">${ICONS.edit}</button>
-            <button type="button" class="btn btn-icon sm btn-ghost" data-br-del="${escapeHtml(bm.id)}" data-br-profile="${escapeHtml(bm.profileId)}" title="Remove from profile">${ICONS.trash}</button>
+            <button type="button" class="btn btn-icon sm btn-ghost" data-br-edit="${escapeHtml(bm.id)}" data-br-profile="${escapeHtml(bm.profileId)}" title="Edit category, title, or tags" aria-label="Edit ${escapeHtml(bm.title)} in ${escapeHtml(bm.profileName || 'its profile')}">${ICONS.edit}</button>
+            <button type="button" class="btn btn-icon sm btn-ghost" data-br-del="${escapeHtml(bm.id)}" data-br-profile="${escapeHtml(bm.profileId)}" title="Remove from profile" aria-label="Delete ${escapeHtml(bm.title)} from ${escapeHtml(bm.profileName || 'its profile')}">${ICONS.trash}</button>
           </div>
         </div>
         <div class="bm-card-foot">
           <div class="bm-sources">
             <span class="chip chip-accent" style="font-size:10.5px;padding:1px 7px;">${escapeHtml(bm.category || 'General')}</span>
+            <span class="chip" style="font-size:10.5px;padding:1px 6px;" title="Copies of this bookmark across profiles">${bm.sources?.length || 1} source${(bm.sources?.length || 1) === 1 ? '' : 's'}</span>
             ${sourcesHtml}${extraSrc}
           </div>
           ${(bm.tags || []).length ? `<div class="bm-tags">${(bm.tags || []).slice(0, 2).map((t) => `<span class="text-muted" style="font-size:11px;">#${escapeHtml(t)}</span>`).join('')}</div>` : ''}
@@ -149,8 +168,9 @@ export function renderBookmarkBrowser(container, props) {
 
   const destTree = profileTrees.get(brState.destProfileId);
   const destFolders = destTree ? listFolders(destTree) : [];
-  if (!brState.destFolder.endsWith('::') && !destFolders.some((f) => `${f.rootKey}::${f.id}` === brState.destFolder)) {
-    brState.destFolder = 'bar::';
+  const dest = parseDest(brState.destFolder);
+  if (dest.folderId && !destFolders.some((f) => f.rootKey === dest.root && f.id === dest.folderId)) {
+    brState.destFolder = destKey('bar', '');
   }
 
   container.innerHTML = `
@@ -191,18 +211,18 @@ export function renderBookmarkBrowser(container, props) {
       </select>
 
       <div class="segmented" role="group" aria-label="Group by">
-        <button type="button" data-br-group="category" class="${brState.groupBy === 'category' ? 'is-active' : ''}">By Topic</button>
-        <button type="button" data-br-group="domain" class="${brState.groupBy === 'domain' ? 'is-active' : ''}">By Domain</button>
-        <button type="button" data-br-group="none" class="${brState.groupBy === 'none' ? 'is-active' : ''}">Flat</button>
+        <button type="button" data-br-group="category" aria-pressed="${brState.groupBy === 'category'}" class="${brState.groupBy === 'category' ? 'is-active' : ''}">By Topic</button>
+        <button type="button" data-br-group="domain" aria-pressed="${brState.groupBy === 'domain'}" class="${brState.groupBy === 'domain' ? 'is-active' : ''}">By Domain</button>
+        <button type="button" data-br-group="none" aria-pressed="${brState.groupBy === 'none'}" class="${brState.groupBy === 'none' ? 'is-active' : ''}">Flat</button>
       </div>
     </div>
 
     <div class="category-pills" role="group" aria-label="Filter by category or topic">
-      <button type="button" class="cat-pill ${brState.category === 'All' ? 'is-active' : ''}" data-br-cat="All">
+      <button type="button" class="cat-pill ${brState.category === 'All' ? 'is-active' : ''}" aria-pressed="${brState.category === 'All'}" data-br-cat="All">
         <span>All</span><span class="cat-n">${baseList.length}</span>
       </button>
       ${categories.filter((c) => (catCounts.get(c) || 0) > 0 || brState.category === c).map((c) => `
-        <button type="button" class="cat-pill ${brState.category === c ? 'is-active' : ''}" data-br-cat="${escapeHtml(c)}">
+        <button type="button" class="cat-pill ${brState.category === c ? 'is-active' : ''}" aria-pressed="${brState.category === c}" data-br-cat="${escapeHtml(c)}">
           <span>${escapeHtml(c)}</span><span class="cat-n">${catCounts.get(c) || 0}</span>
         </button>
       `).join('')}
@@ -221,10 +241,10 @@ export function renderBookmarkBrowser(container, props) {
             ${profiles.map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === brState.destProfileId ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
           </select>
           <select id="br-dest-folder" class="select" style="width:auto;min-width:165px;" aria-label="Target folder">
-            <option value="bar::" ${brState.destFolder === 'bar::' ? 'selected' : ''}>Bookmarks Bar (Root)</option>
-            ${destFolders.filter((f) => f.rootKey === 'bar').map((f) => `<option value="bar::${escapeHtml(f.id)}" ${brState.destFolder === `bar::${f.id}` ? 'selected' : ''}>${'— '.repeat(f.depth + 1)}${escapeHtml(f.title)}</option>`).join('')}
-            <option value="other::" ${brState.destFolder === 'other::' ? 'selected' : ''}>Other Bookmarks (Root)</option>
-            ${destFolders.filter((f) => f.rootKey === 'other').map((f) => `<option value="other::${escapeHtml(f.id)}" ${brState.destFolder === `other::${f.id}` ? 'selected' : ''}>${'— '.repeat(f.depth + 1)}${escapeHtml(f.title)}</option>`).join('')}
+            ${ROOTS.map((root) => `
+              <option value="${escapeHtml(destKey(root, ''))}" ${brState.destFolder === destKey(root, '') ? 'selected' : ''}>${escapeHtml(ROOT_LABELS[root])} (Root)</option>
+              ${destFolders.filter((f) => f.rootKey === root).map((f) => `<option value="${escapeHtml(destKey(root, f.id))}" ${brState.destFolder === destKey(root, f.id) ? 'selected' : ''}>${'— '.repeat(f.depth + 1)}${escapeHtml(f.title)}</option>`).join('')}
+            `).join('')}
           </select>
           <button type="button" class="btn btn-sm btn-primary" id="br-send-selected">${ICONS.plus}<span>Add to Profile</span></button>
         </div>
@@ -300,7 +320,7 @@ export function renderBookmarkBrowser(container, props) {
   container.querySelectorAll('.js-br-cb').forEach((cb) => {
     cb.addEventListener('change', () => {
       const key = cb.dataset.key;
-      const bm = sorted.find((b) => `${b.profileId || 'all'}::${b.id}::${b.url}` === key);
+      const bm = sorted.find((b) => bmKey(b) === key);
       if (cb.checked && bm) brState.selected.set(key, bm);
       else brState.selected.delete(key);
       renderBookmarkBrowser(container, currentArgs);
@@ -328,7 +348,7 @@ export function renderBookmarkBrowser(container, props) {
 
   container.querySelector('#br-dest-profile')?.addEventListener('change', (e) => {
     brState.destProfileId = e.target.value;
-    brState.destFolder = 'bar::';
+    brState.destFolder = destKey('bar', '');
     renderBookmarkBrowser(container, currentArgs);
   });
 
@@ -336,10 +356,18 @@ export function renderBookmarkBrowser(container, props) {
     brState.destFolder = e.target.value;
   });
 
-  container.querySelector('#br-send-selected')?.addEventListener('click', async () => {
-    const [root, folderId] = brState.destFolder.split('::');
+  container.querySelector('#br-send-selected')?.addEventListener('click', async (e) => {
+    const { root, folderId } = parseDest(brState.destFolder);
     const items = [...brState.selected.values()];
-    await onBulkAddToProfile?.(brState.destProfileId, root || 'bar', folderId || null, items);
-    brState.selected.clear();
+    e.currentTarget.disabled = true;
+    try {
+      const ok = await onBulkAddToProfile?.(brState.destProfileId, root, folderId, items);
+      if (ok) {
+        brState.selected.clear();
+        renderBookmarkBrowser(container, currentArgs);
+      }
+    } finally {
+      if (e.currentTarget.isConnected) e.currentTarget.disabled = false;
+    }
   });
 }

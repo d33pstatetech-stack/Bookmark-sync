@@ -6,17 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>MarkBridge — Cross-Browser Native Bookmark Sync</title>
   <meta name="description" content="Sync, organize, visualize, and restore native browser bookmarks across Chrome, Firefox, Edge, and Brave with custom profiles and a live bookmarks bar mockup.">
-  <script>
-    try {
-      const saved = localStorage.getItem('markbridge-color-scheme');
-      if (saved === 'light' || saved === 'dark') {
-        document.querySelector('meta[name="color-scheme"]').content = saved;
-      }
-    } catch {}
-  </script>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <script src="/js/theme-init.js"></script>
   <link rel="stylesheet" href="/css/styles.css">
 </head>
 <body>
@@ -179,6 +169,7 @@
         <button type="button" class="btn btn-icon modal-close" data-close-dialog="dialog-item" aria-label="Close dialog">&times;</button>
       </div>
       <div class="modal-body">
+        <p class="modal-lead" id="item-note" hidden></p>
         <input type="hidden" id="item-mode">
         <input type="hidden" id="item-id">
         <input type="hidden" id="item-profile-id">
@@ -249,6 +240,37 @@
       <div class="modal-footer">
         <button value="cancel" class="btn btn-subtle" autofocus>Cancel</button>
         <button value="confirm" class="btn btn-danger" id="dialog-confirm-btn">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Multi-choice Dialog (dirty export/snapshot, save conflicts) -->
+  <dialog id="dialog-choice" class="modal modal-sm" aria-labelledby="dialog-choice-title">
+    <form method="dialog" class="modal-form">
+      <div class="modal-header">
+        <h1 id="dialog-choice-title">Choose</h1>
+      </div>
+      <div class="modal-body">
+        <p id="dialog-choice-message"></p>
+      </div>
+      <div class="modal-footer" id="dialog-choice-footer"></div>
+    </form>
+  </dialog>
+
+  <!-- Token Pairing Dialog (shown on 401) -->
+  <dialog id="dialog-token" class="modal modal-sm" aria-labelledby="dialog-token-title">
+    <form method="dialog" class="modal-form">
+      <div class="modal-header"><h1 id="dialog-token-title">Pair with MarkBridge</h1></div>
+      <div class="modal-body">
+        <p class="modal-lead">This server requires an access token. Paste the token printed by the server (or open the pairing link it printed, which carries the token in the URL).</p>
+        <div class="field">
+          <label for="token-input">Access token</label>
+          <input type="password" id="token-input" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button value="cancel" class="btn btn-subtle">Cancel</button>
+        <button value="save" class="btn btn-primary" id="token-save-btn">Save Token</button>
       </div>
     </form>
   </dialog>

@@ -22,40 +22,49 @@
     <div class="field">
       <label for="server-url">Backend URL</label>
       <div class="row">
-        <input type="url" id="server-url" placeholder="http://localhost:3847">
-        <button type="button" id="btn-connect" class="btn btn-sm">Connect</button>
+        <input type="url" id="server-url" placeholder="http://localhost:3847" autocomplete="off" spellcheck="false">
+        <button type="button" id="btn-connect" class="btn btn-sm" disabled>Connect</button>
       </div>
     </div>
 
     <div class="field">
+      <label for="server-token">Server Token</label>
+      <input type="password" id="server-token" placeholder="Paste the token printed by the MarkBridge server" autocomplete="off" spellcheck="false">
+    </div>
+
+    <div class="field">
       <label for="profile-select">This Browser's Profile</label>
-      <select id="profile-select">
-        <option value="">Click Connect to load profiles...</option>
+      <select id="profile-select" disabled>
+        <option value="">Loading…</option>
       </select>
     </div>
 
     <div class="summary-card" id="summary-card">
-      <div class="sum-row"><span>Local bar</span><strong id="local-count">—</strong></div>
+      <div class="sum-row"><span>Local bookmarks</span><strong id="local-count">—</strong></div>
       <div class="sum-row"><span>Sync pulls</span><strong id="target-name">—</strong></div>
+      <div class="sum-row"><span>Original backup</span><strong id="original-backup">—</strong></div>
+      <div class="sum-row"><span>Pre-pull backup</span><strong id="prepull-backup">—</strong></div>
       <div class="sum-row"><span>Last action</span><strong id="last-action">Never</strong></div>
+      <div class="sum-row"><span>Auto-pull</span><strong id="auto-status">—</strong></div>
     </div>
 
     <div class="actions">
-      <button type="button" id="btn-push" class="btn btn-secondary">Push My Bookmarks (Backup)</button>
-      <button type="button" id="btn-pull" class="btn btn-primary">Pull &amp; Replace Bookmarks Bar</button>
-      <button type="button" id="btn-restore" class="btn btn-ghost">Restore Local Safety Backup</button>
+      <button type="button" id="btn-push" class="btn btn-secondary" disabled>Push My Bookmarks (Backup)</button>
+      <button type="button" id="btn-pull" class="btn btn-primary" disabled>Pull &amp; Replace Bookmarks</button>
+      <button type="button" id="btn-restore-prepull" class="btn btn-ghost" disabled>Restore Pre-Pull Backup</button>
+      <button type="button" id="btn-restore-original" class="btn btn-ghost" disabled>Restore Original Backup</button>
     </div>
 
     <label class="toggle-row">
-      <input type="checkbox" id="auto-sync-cb">
-      <span>Auto-pull every 15 minutes</span>
+      <input type="checkbox" id="auto-sync-cb" disabled>
+      <span>Auto-pull every 15 minutes (skips if local bookmarks changed)</span>
     </label>
 
     <div class="message" id="status-msg" role="status" aria-live="polite" hidden></div>
   </main>
 
   <footer class="ftr">
-    <button type="button" id="btn-open-web" class="link-btn">Open Web Manager &rarr;</button>
+    <button type="button" id="btn-open-web" class="link-btn" disabled>Open Web Manager &rarr;</button>
   </footer>
 
   <script type="module" src="popup.js"></script>

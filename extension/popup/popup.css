@@ -67,7 +67,7 @@ h1 { margin: 0; font-size: 14px; font-weight: 700; }
 .field label { font-size: 11.5px; font-weight: 600; color: var(--muted); }
 .row { display: flex; gap: 6px; }
 
-input[type="url"], select {
+input[type="url"], input[type="password"], select {
   width: 100%;
   padding: 7px 9px;
   border-radius: 7px;
@@ -142,6 +142,10 @@ input[type="url"], select {
   font-size: 12px;
   border: 1px solid var(--border);
   background: var(--surface);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
 }
 .message.is-ok { border-color: var(--ok); color: var(--ok); }
 .message.is-err { border-color: var(--err); color: var(--err); }

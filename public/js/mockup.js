@@ -1,5 +1,5 @@
 import { ICONS, escapeHtml, favHtml, getDomain } from './icons.js';
-import { countTree, findNodeLocation, moveNode, reorderSibling } from './tree.js';
+import { ROOTS, ROOT_LABELS, countTree, findNodeLocation, moveNode } from './tree.js';
 
 /**
  * Interactive Browser Mockup Renderer
@@ -13,23 +13,27 @@ const state = {
   layout: 'bar',          // 'bar' | 'sidebar' | 'both'
   chromeTheme: 'match',   // 'match' | 'light' | 'dark'
   openFolderId: null,     // currently open bar dropdown folder ID
-  openSubFolderId: null,  // currently open nested subfolder popover
   overflowOpen: false,
-  expandedSidebar: new Set(),
+  expandedSidebar: null,  // null = first visit (auto-expand); Set afterwards, even if empty
+  expandedForProfileId: null,
   draggingId: null,
 };
 
 let activeDropdownEl = null;
+let activeDropdownAnchor = null;
 let docClickBound = false;
 
-export function closeMockupDropdown() {
+export function closeMockupDropdown(returnFocus = false) {
   if (activeDropdownEl) {
     activeDropdownEl.remove();
     activeDropdownEl = null;
   }
   state.openFolderId = null;
   state.overflowOpen = false;
-  document.querySelectorAll('.bf-bar-item.is-open').forEach((el) => el.classList.remove('is-open'));
+  document.querySelectorAll('.bf-bar-item.is-open, .bf-overflow-btn.is-open')
+    .forEach((el) => { el.classList.remove('is-open'); el.setAttribute('aria-expanded', 'false'); });
+  if (returnFocus && activeDropdownAnchor?.isConnected) activeDropdownAnchor.focus();
+  activeDropdownAnchor = null;
 }
 
 function bindGlobalClose() {
@@ -42,7 +46,7 @@ function bindGlobalClose() {
     closeMockupDropdown();
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && activeDropdownEl) closeMockupDropdown();
+    if (e.key === 'Escape' && activeDropdownEl) closeMockupDropdown(true);
   });
 }
 
@@ -63,7 +67,6 @@ export function renderBrowserMockup(container, {
   onAddBookmark,
   onAddFolder,
   onEditNode,
-  onDeleteNode,
   onSave,
   onExport,
   onUndo,
@@ -73,7 +76,9 @@ export function renderBrowserMockup(container, {
   dirty = false,
   profiles = [],
   onSelectProfile = null,
+  saving = false,
 }) {
+  closeMockupDropdown(); // never carry a stale dropdown across renders
   bindGlobalClose();
   if (!profile || !tree) {
     container.innerHTML = `<div class="empty-state"><strong>No profile selected</strong>Create or pick a profile to visualize it inside the browser mockup.</div>`;
@@ -86,10 +91,15 @@ export function renderBrowserMockup(container, {
   const showBar = state.layout === 'bar' || state.layout === 'both';
   const showSidebar = state.layout === 'sidebar' || state.layout === 'both';
 
-  // Ensure top-level folders start expanded in sidebar for visibility
-  if (state.expandedSidebar.size === 0 && tree.bar?.length) {
-    for (const n of tree.bar) {
-      if (n.type === 'folder') state.expandedSidebar.add(n.id);
+  // Expand top-level folders on first visit / profile switch only; an empty
+  // Set afterwards means the user collapsed everything — keep it collapsed.
+  if (state.expandedSidebar === null || state.expandedForProfileId !== profile.id) {
+    state.expandedSidebar = new Set();
+    state.expandedForProfileId = profile.id;
+    for (const root of ROOTS) {
+      for (const n of tree[root] || []) {
+        if (n.type === 'folder') state.expandedSidebar.add(n.id);
+      }
     }
   }
 
@@ -105,30 +115,30 @@ export function renderBrowserMockup(container, {
 
         <div class="segmented" role="group" aria-label="Browser skin">
           ${['chrome', 'firefox', 'edge', 'arc'].map((sk) => `
-            <button type="button" data-skin="${sk}" class="${state.skin === sk ? 'is-active' : ''}">${sk.charAt(0).toUpperCase() + sk.slice(1)}</button>
+            <button type="button" data-skin="${sk}" aria-pressed="${state.skin === sk}" class="${state.skin === sk ? 'is-active' : ''}">${sk.charAt(0).toUpperCase() + sk.slice(1)}</button>
           `).join('')}
         </div>
 
         <div class="segmented" role="group" aria-label="Layout mode">
-          <button type="button" data-layout="bar" class="${state.layout === 'bar' ? 'is-active' : ''}">Bar</button>
-          <button type="button" data-layout="sidebar" class="${state.layout === 'sidebar' ? 'is-active' : ''}">Sidebar</button>
-          <button type="button" data-layout="both" class="${state.layout === 'both' ? 'is-active' : ''}">Both</button>
+          <button type="button" data-layout="bar" aria-pressed="${state.layout === 'bar'}" class="${state.layout === 'bar' ? 'is-active' : ''}">Bar</button>
+          <button type="button" data-layout="sidebar" aria-pressed="${state.layout === 'sidebar'}" class="${state.layout === 'sidebar' ? 'is-active' : ''}">Sidebar</button>
+          <button type="button" data-layout="both" aria-pressed="${state.layout === 'both'}" class="${state.layout === 'both' ? 'is-active' : ''}">Both</button>
         </div>
 
         <div class="segmented" role="group" aria-label="Browser chrome theme">
-          <button type="button" data-ctheme="match" class="${state.chromeTheme === 'match' ? 'is-active' : ''}" title="Match app theme">Auto</button>
-          <button type="button" data-ctheme="light" class="${state.chromeTheme === 'light' ? 'is-active' : ''}">Light</button>
-          <button type="button" data-ctheme="dark" class="${state.chromeTheme === 'dark' ? 'is-active' : ''}">Dark</button>
+          <button type="button" data-ctheme="match" aria-pressed="${state.chromeTheme === 'match'}" class="${state.chromeTheme === 'match' ? 'is-active' : ''}" title="Match app theme">Auto</button>
+          <button type="button" data-ctheme="light" aria-pressed="${state.chromeTheme === 'light'}" class="${state.chromeTheme === 'light' ? 'is-active' : ''}">Light</button>
+          <button type="button" data-ctheme="dark" aria-pressed="${state.chromeTheme === 'dark'}" class="${state.chromeTheme === 'dark' ? 'is-active' : ''}">Dark</button>
         </div>
       </div>
 
       <div class="mockup-controls-group">
-        ${onUndo ? `<button type="button" class="btn btn-sm btn-ghost" data-act="undo" ${canUndo ? '' : 'disabled'} title="Undo">${ICONS.undo}</button>` : ''}
-        ${onRedo ? `<button type="button" class="btn btn-sm btn-ghost" data-act="redo" ${canRedo ? '' : 'disabled'} title="Redo">${ICONS.redo}</button>` : ''}
+        ${onUndo ? `<button type="button" class="btn btn-sm btn-ghost" data-act="undo" ${canUndo ? '' : 'disabled'} title="Undo" aria-label="Undo">${ICONS.undo}</button>` : ''}
+        ${onRedo ? `<button type="button" class="btn btn-sm btn-ghost" data-act="redo" ${canRedo ? '' : 'disabled'} title="Redo" aria-label="Redo">${ICONS.redo}</button>` : ''}
         <button type="button" class="btn btn-sm" data-act="add-folder">${ICONS.folderPlus}<span>Folder</span></button>
         <button type="button" class="btn btn-sm" data-act="add-bm">${ICONS.plus}<span>Bookmark</span></button>
         ${onExport ? `<button type="button" class="btn btn-sm" data-act="export">${ICONS.download}<span>Export File</span></button>` : ''}
-        ${onSave ? `<button type="button" class="btn btn-sm btn-primary" data-act="save">${ICONS.save}<span>${dirty ? 'Save*' : 'Saved'}</span></button>` : ''}
+        ${onSave ? `<button type="button" class="btn btn-sm btn-primary" data-act="save" ${saving ? 'disabled' : ''}>${ICONS.save}<span>${saving ? 'Saving…' : dirty ? 'Save*' : 'Saved'}</span></button>` : ''}
       </div>
     </div>
   `;
@@ -137,7 +147,7 @@ export function renderBrowserMockup(container, {
     if (node.type === 'folder') {
       return `
         <div class="bf-bar-item-wrap">
-          <button type="button" class="bf-bar-item" draggable="true" data-node-id="${escapeHtml(node.id)}" data-node-type="folder" data-folder-id="${escapeHtml(node.id)}" title="${escapeHtml(node.title)} (${(node.children || []).length} items)">
+          <button type="button" class="bf-bar-item" draggable="true" data-node-id="${escapeHtml(node.id)}" data-node-type="folder" data-folder-id="${escapeHtml(node.id)}" aria-haspopup="menu" aria-expanded="false" title="${escapeHtml(node.title)} (${(node.children || []).length} items)">
             <span class="folder-icon">${ICONS.folder}</span>
             <span class="label">${escapeHtml(node.title)}</span>
           </button>
@@ -159,8 +169,8 @@ export function renderBrowserMockup(container, {
       const expanded = state.expandedSidebar.has(node.id);
       return `
         <div class="bf-sb-folder">
-          <div class="bf-sb-item" draggable="true" data-node-id="${escapeHtml(node.id)}" data-node-type="folder" data-sb-folder="${escapeHtml(node.id)}">
-            <button type="button" class="picker-toggle" data-sb-toggle="${escapeHtml(node.id)}" aria-label="${expanded ? 'Collapse' : 'Expand'} ${escapeHtml(node.title)}">${expanded ? ICONS.chevronDown : ICONS.chevronRight}</button>
+          <div class="bf-sb-item" draggable="true" tabindex="0" role="button" aria-label="${escapeHtml(node.title)} folder — press Enter to rename" data-node-id="${escapeHtml(node.id)}" data-node-type="folder" data-sb-folder="${escapeHtml(node.id)}">
+            <button type="button" class="picker-toggle" data-sb-toggle="${escapeHtml(node.id)}" aria-expanded="${expanded}" aria-label="${expanded ? 'Collapse' : 'Expand'} ${escapeHtml(node.title)}">${expanded ? ICONS.chevronDown : ICONS.chevronRight}</button>
             <span class="folder-icon">${ICONS.folder}</span>
             <span class="bf-dd-title">${escapeHtml(node.title)}</span>
             <span class="count-pill" style="font-size:10px;padding:0 5px;">${(node.children || []).length}</span>
@@ -170,7 +180,7 @@ export function renderBrowserMockup(container, {
       `;
     }
     return `
-      <div class="bf-sb-item" draggable="true" data-node-id="${escapeHtml(node.id)}" data-node-type="bookmark" title="${escapeHtml(node.url)}">
+      <div class="bf-sb-item" draggable="true" tabindex="0" role="button" aria-label="${escapeHtml(node.title)} — press Enter to edit" data-node-id="${escapeHtml(node.id)}" data-node-type="bookmark" title="${escapeHtml(node.url)}">
         <span style="width:16px;flex-shrink:0;"></span>
         ${favHtml(node.url, node.title, true)}
         <span class="bf-dd-title">${escapeHtml(node.title)}</span>
@@ -208,29 +218,22 @@ export function renderBrowserMockup(container, {
         <div class="bf-bookmarks-bar" role="region" aria-label="Mockup bookmarks bar">
           <div class="bf-bar-items" id="bf-bar-items">${barItems || `<span class="text-muted" style="font-size:12px;padding:4px 8px;">Bookmarks bar is empty — drag or add bookmarks</span>`}</div>
           <div class="bf-bar-end-drop" id="bf-bar-end-drop" data-root-drop="bar" title="Drop here to place at the end of the bookmarks bar"></div>
-          <button type="button" class="bf-overflow-btn" id="bf-overflow-btn" aria-label="More bookmarks" title="View all / overflow bookmarks" hidden>&raquo;</button>
+          <button type="button" class="bf-overflow-btn" id="bf-overflow-btn" aria-label="More bookmarks" aria-haspopup="menu" aria-expanded="false" title="View all / overflow bookmarks" hidden>&raquo;</button>
         </div>
       ` : ''}
 
       <div class="bf-body" ${compact ? 'style="min-height:300px;"' : ''}>
         ${showSidebar ? `
           <aside class="bf-sidebar" aria-label="Mockup bookmarks sidebar">
-            <div class="bf-sidebar-title">
-              <span>Bookmarks Bar</span>
-              <span style="font-weight:500;">${(tree.bar || []).length}</span>
-            </div>
-            <div class="bf-sb-root" data-root-drop="bar">
-              ${renderSidebarNodes(tree.bar) || `<div class="bf-dd-empty" data-root-drop="bar">Drop items here</div>`}
-            </div>
-            ${tree.other?.length ? `
-              <div class="bf-sidebar-title" style="margin-top:12px;">
-                <span>Other Bookmarks</span>
-                <span style="font-weight:500;">${tree.other.length}</span>
+            ${ROOTS.filter((root) => root === 'bar' || tree[root]?.length).map((root, i) => `
+              <div class="bf-sidebar-title" ${i > 0 ? 'style="margin-top:12px;"' : ''}>
+                <span>${escapeHtml(ROOT_LABELS[root])}</span>
+                <span style="font-weight:500;">${(tree[root] || []).length}</span>
               </div>
-              <div class="bf-sb-root" data-root-drop="other">
-                ${renderSidebarNodes(tree.other)}
+              <div class="bf-sb-root" data-root-drop="${root}">
+                ${renderSidebarNodes(tree[root]) || `<div class="bf-dd-empty" data-root-drop="${root}">Drop items here</div>`}
               </div>
-            ` : ''}
+            `).join('')}
           </aside>
         ` : ''}
 
@@ -241,6 +244,7 @@ export function renderBrowserMockup(container, {
             <div class="bf-viewport-stats">
               <span class="chip">${counts.bookmarks} bookmarks</span>
               <span class="chip">${counts.folders} folders</span>
+              ${ROOTS.filter((root) => tree[root]?.length).map((root) => `<span class="chip">${escapeHtml(ROOT_LABELS[root])}: ${tree[root].length}</span>`).join('')}
               <span class="chip ${dirty ? 'chip-warn' : 'chip-ok'}">${dirty ? 'Unsaved changes' : 'Synced with DB'}</span>
             </div>
           </div>
@@ -254,14 +258,15 @@ export function renderBrowserMockup(container, {
   const rerun = () => {
     renderBrowserMockup(container, {
       profile, tree, compact, onMutate, onAddBookmark, onAddFolder, onEditNode,
-      onDeleteNode, onSave, onExport, onUndo, onRedo, canUndo, canRedo, dirty, profiles, onSelectProfile,
+      onSave, onExport, onUndo, onRedo, canUndo, canRedo, dirty, profiles, onSelectProfile, saving,
     });
   };
 
   // Bind controls
-  container.querySelector('#mockup-profile-select')?.addEventListener('change', (e) => {
+  container.querySelector('#mockup-profile-select')?.addEventListener('change', async (e) => {
     closeMockupDropdown();
-    onSelectProfile?.(e.target.value);
+    const ok = await onSelectProfile?.(e.target.value);
+    if (ok === false) rerun(); // revert select to active profile
   });
   container.querySelectorAll('[data-skin]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -409,18 +414,26 @@ export function renderBrowserMockup(container, {
         if (loc?.node) openFolderDropdown(el, loc.node, false);
       });
     } else {
-      el.addEventListener('dblclick', () => {
+      const edit = () => {
         const loc = findNodeLocation(tree, el.dataset.nodeId);
         if (loc?.node) onEditNode?.(loc.node);
+      };
+      el.addEventListener('dblclick', edit);
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); edit(); }
       });
     }
   });
 
   container.querySelectorAll('.bf-sb-item[data-node-id]').forEach((el) => {
     bindDragTarget(el, { horizontal: false, rootKey: 'bar' });
-    el.addEventListener('dblclick', () => {
+    const edit = () => {
       const loc = findNodeLocation(tree, el.dataset.nodeId);
       if (loc?.node) onEditNode?.(loc.node);
+    };
+    el.addEventListener('dblclick', edit);
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && e.target === el) { e.preventDefault(); edit(); }
     });
   });
 
@@ -466,7 +479,9 @@ export function renderBrowserMockup(container, {
     closeMockupDropdown();
     state.openFolderId = folderNode.id;
     state.overflowOpen = isOverflow;
+    activeDropdownAnchor = anchorEl;
     anchorEl.classList.add('is-open');
+    anchorEl.setAttribute('aria-expanded', 'true');
 
     const dd = document.createElement('div');
     dd.className = `bf-dropdown${isMockupDark() ? ' is-dark' : ''}`;
@@ -484,7 +499,7 @@ export function renderBrowserMockup(container, {
       const pad = depth * 14;
       if (child.type === 'folder') {
         return `
-          <div class="bf-dd-item" draggable="true" data-node-id="${escapeHtml(child.id)}" data-node-type="folder" style="padding-inline-start:${8 + pad}px">
+          <div class="bf-dd-item" draggable="true" tabindex="0" role="menuitem" aria-label="${escapeHtml(child.title)} folder — press Enter to rename" data-node-id="${escapeHtml(child.id)}" data-node-type="folder" style="padding-inline-start:${8 + pad}px">
             <span class="folder-icon">${ICONS.folder}</span>
             <span class="bf-dd-title">${escapeHtml(child.title)}</span>
             <span class="text-muted" style="font-size:11px;">${(child.children || []).length}</span>
@@ -493,7 +508,7 @@ export function renderBrowserMockup(container, {
         `;
       }
       return `
-        <div class="bf-dd-item" draggable="true" data-node-id="${escapeHtml(child.id)}" data-node-type="bookmark" style="padding-inline-start:${8 + pad}px" title="${escapeHtml(child.url)}">
+        <div class="bf-dd-item" draggable="true" tabindex="0" role="menuitem" aria-label="${escapeHtml(child.title)} — press Enter to edit" data-node-id="${escapeHtml(child.id)}" data-node-type="bookmark" style="padding-inline-start:${8 + pad}px" title="${escapeHtml(child.url)}">
           ${favHtml(child.url, child.title, true)}
           <span class="bf-dd-title">${escapeHtml(child.title)}</span>
           <span class="text-muted" style="font-size:10.5px;">${escapeHtml(getDomain(child.url))}</span>
@@ -505,8 +520,8 @@ export function renderBrowserMockup(container, {
       <div class="bf-dropdown-head">
         <span>${escapeHtml(folderNode.title)}</span>
         <span style="display:flex;gap:4px;">
-          ${folderNode.id ? `<button type="button" class="btn btn-xs btn-ghost" data-dd-add-folder title="New subfolder">${ICONS.folderPlus}</button>` : ''}
-          ${folderNode.id ? `<button type="button" class="btn btn-xs btn-ghost" data-dd-add-bm title="Add bookmark">${ICONS.plus}</button>` : ''}
+          ${folderNode.id ? `<button type="button" class="btn btn-xs btn-ghost" data-dd-add-folder title="New subfolder" aria-label="New subfolder in ${escapeHtml(folderNode.title)}">${ICONS.folderPlus}</button>` : ''}
+          ${folderNode.id ? `<button type="button" class="btn btn-xs btn-ghost" data-dd-add-bm title="Add bookmark" aria-label="Add bookmark in ${escapeHtml(folderNode.title)}">${ICONS.plus}</button>` : ''}
         </span>
       </div>
       ${(folderNode.children || []).length
@@ -520,7 +535,7 @@ export function renderBrowserMockup(container, {
     // Position cleanly under anchor, clamped to viewport
     const rect = anchorEl.getBoundingClientRect();
     const ddRect = dd.getBoundingClientRect();
-    const top = Math.min(window.innerHeight - ddRect.height - 12, rect.bottom + 4);
+    const top = Math.max(12, Math.min(window.innerHeight - ddRect.height - 12, rect.bottom + 4));
     const left = Math.max(12, Math.min(window.innerWidth - ddRect.width - 12, rect.left));
     dd.style.top = `${top}px`;
     dd.style.left = `${left}px`;
@@ -536,12 +551,17 @@ export function renderBrowserMockup(container, {
 
     dd.querySelectorAll('.bf-dd-item[data-node-id]').forEach((el) => {
       bindDragTarget(el, { horizontal: false, rootKey: 'bar' });
-      el.addEventListener('dblclick', () => {
+      const edit = () => {
         const loc = findNodeLocation(tree, el.dataset.nodeId);
         if (loc?.node) {
           closeMockupDropdown();
           onEditNode?.(loc.node);
         }
+      };
+      el.addEventListener('dblclick', edit);
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); edit(); }
+        else if (e.key === 'Escape') { e.preventDefault(); closeMockupDropdown(true); }
       });
     });
 
@@ -559,6 +579,3 @@ export function renderBrowserMockup(container, {
     });
   }
 }
-
-// Re-export helper for keyboard reorder callers
-export { reorderSibling };

@@ -1,13 +1,14 @@
 {
   "manifest_version": 3,
   "name": "MarkBridge — Native Bookmark Sync",
-  "version": "1.0.0",
-  "description": "Syncs and directly replaces your browser's native bookmarks bar from a MarkBridge server or custom profile, with automatic original backup.",
+  "version": "1.1.0",
+  "description": "Syncs and replaces your browser's native bookmarks from a MarkBridge server. Your original bookmarks backup is preserved write-once, alongside a rolling pre-pull backup.",
   "permissions": [
     "bookmarks",
     "storage",
     "alarms",
-    "notifications"
+    "notifications",
+    "unlimitedStorage"
   ],
   "host_permissions": [
     "http://localhost/*",
@@ -18,18 +19,18 @@
     "http://*/*"
   ],
   "icons": {
+    "128": "icons/icon-128.png",
     "16": "icons/icon-16.png",
-    "48": "icons/icon-48.png",
-    "128": "icons/icon-128.png"
+    "48": "icons/icon-48.png"
   },
   "action": {
-    "default_title": "MarkBridge Bookmark Sync",
-    "default_popup": "popup/popup.html",
     "default_icon": {
+      "128": "icons/icon-128.png",
       "16": "icons/icon-16.png",
-      "48": "icons/icon-48.png",
-      "128": "icons/icon-128.png"
-    }
+      "48": "icons/icon-48.png"
+    },
+    "default_popup": "popup/popup.html",
+    "default_title": "MarkBridge Bookmark Sync"
   },
   "background": {
     "service_worker": "service-worker.js",

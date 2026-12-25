@@ -120,7 +120,8 @@ const RULES = [
 export function extractDomain(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
   try {
-    const parsed = new URL(rawUrl);
+    const cleaned = rawUrl.replace(/[\t\r\n]/g, '').replace(/^[\u0000-\u0020]+/, '').slice(0, 8192);
+    const parsed = new URL(cleaned);
     return parsed.hostname.replace(/^www\./i, '').toLowerCase();
   } catch {
     return '';
@@ -128,8 +129,10 @@ export function extractDomain(rawUrl) {
 }
 
 export function inferCategory(rawUrl, title = '') {
-  const host = extractDomain(rawUrl);
-  const haystack = `${host} ${rawUrl || ''} ${title || ''}`.toLowerCase();
+  const safeUrl = typeof rawUrl === 'string' ? rawUrl.slice(0, 8192) : '';
+  const safeTitle = typeof title === 'string' ? title.slice(0, 1000) : '';
+  const host = extractDomain(safeUrl);
+  const haystack = `${host} ${safeUrl} ${safeTitle}`.toLowerCase();
 
   for (const rule of RULES) {
     if (host && rule.domains.some((d) => host === d || host.endsWith(`.${d}`))) {

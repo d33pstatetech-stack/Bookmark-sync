@@ -2,8 +2,8 @@
 
 @layer theme {
   :root {
-    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    --font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
 
     /* Color tokens — adaptive light / dark via light-dark() */
     color-scheme: light dark;
@@ -1809,4 +1809,18 @@
   .text-muted { color: var(--text-muted); }
   .flex-1 { flex: 1; min-width: 0; }
   .gap-sm { display: flex; gap: 6px; align-items: center; }
+}
+
+@layer components {
+  /* Keyboard focus for mockup items (Enter edits) + inert unsafe URLs */
+  .bf-dd-item:focus-visible,
+  .bf-sb-item:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .bm-card-title .bm-inert-url {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 }
